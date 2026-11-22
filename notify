@@ -423,6 +423,10 @@ focus_konsole_panel() {
     fi
   fi
 
+  if [[ -n "${ZELLIJ_SESSION_NAME:-}" ]] && [[ -n "${ZELLIJ_PANE_ID:-}" ]] && command -v zellij >/dev/null 2>&1; then
+    run_cmd zellij --session "$ZELLIJ_SESSION_NAME" action focus-pane-id "terminal_$ZELLIJ_PANE_ID" >/dev/null 2>&1
+  fi
+
   [[ "$switched" == "1" ]]
 }
 
