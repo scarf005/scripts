@@ -1,0 +1,6 @@
+#!/bin/bash
+# Run clangd in bnwork.slice with 4 index workers, so background indexing of large C++ trees yields CPU to interactive work.
+if systemd-run --user --scope --quiet --collect --slice=bnwork.slice true 2>/dev/null; then
+	exec systemd-run --user --scope --quiet --collect --slice=bnwork.slice /usr/bin/clangd -j=4 "$@"
+fi
+exec /usr/bin/clangd -j=4 "$@"
