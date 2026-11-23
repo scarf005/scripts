@@ -1,0 +1,572 @@
+#!/usr/bin/env -S renk script
+---
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+
+[dev-dependencies]
+tempfile = "3"
+---
+
+use clap.{Parser, ValueEnum}
+use regex.Regex
+use std.collections.HashMap
+use std.io.{IsTerminal, Write}
+use std.path.PathBuf
+use std.process.{Command, Stdio}
+
+const ASSISTED_BY: &str = r"^assisted-by:"
+const AI_CO_AUTHOR: &str = r"^co-authored-by:.*<([^>]*\[bot\]@[^>]*|noreply@anthropic\.com|noreply@aider\.chat|cursoragent@cursor\.com|[^>]*\+copilot@users\.noreply\.github\.com)>"
+const EXAMPLES: &str = "Examples:
+  git-strip-ai-trailers.rk                  preview HEAD
+  git-strip-ai-trailers.rk -f               rewrite HEAD
+  git-strip-ai-trailers.rk -f @{u}          rewrite the commits not pushed yet
+  git-strip-ai-trailers.rk -C ../repo --root -m '^reviewed-by:.*bot'"
+
+/// Remove Assisted-by and AI or bot Co-authored-by trailers from commit messages.
+///
+/// Show the trailers to remove in BASE..HEAD (only HEAD without BASE). With --force, rewrite those
+/// commits and move HEAD to the new tip. Trees, authors, committers and dates stay the same.
+/// Signatures are dropped. No hooks run.
+#[derive(Parser)]
+#[command(name = "git-strip-ai-trailers.rk", bin_name = "git-strip-ai-trailers.rk", version, after_help = EXAMPLES)]
+struct Cli:
+    /// Rewrite BASE..HEAD, such as main, @{u} or HEAD~3 (default: HEAD only)
+    #[arg(value_name = "BASE", conflicts_with = "root")]
+    base: Option[String]
+    /// Rewrite every commit reachable from HEAD
+    #[arg(long)]
+    root: bool
+    /// Run in DIR instead of the current directory
+    #[arg(short = 'C', value_name = "DIR", default_value = ".")]
+    dir: PathBuf
+    /// Rewrite the commits; without it, only show the trailers to remove
+    #[arg(short, long)]
+    force: bool
+    /// With --force, also rewrite commits that a remote-tracking branch already contains
+    #[arg(long)]
+    allow_pushed: bool
+    /// Also remove trailers that match REGEX (case-insensitive, repeatable)
+    #[arg(short = 'm', long = "match", value_name = "REGEX")]
+    extra: Vec[String]
+    /// Keep Assisted-by trailers
+    #[arg(long)]
+    keep_assisted_by: bool
+    /// Keep AI and bot Co-authored-by trailers
+    #[arg(long)]
+    keep_co_authored_by: bool
+    #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+    color: ColorMode
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum ColorMode:
+    Auto
+    Always
+    Never
+
+struct Git:
+    dir: PathBuf
+
+impl Git:
+    fn output(&self, args: &[&str], input: Option[&[u8]]) -> Result[Vec[u8], String]:
+        let mut command = Command.new("git")
+        command.arg("-C").arg(&self.dir).args(args)
+        // -C must pick the repository, even inside a hook that exports these.
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_REPLACE_REF_BASE"]:
+            command.env_remove(name)
+        // A replace ref would otherwise be written into the rewritten history.
+        command.env("GIT_NO_REPLACE_OBJECTS", "1")
+        command.stdin(if input.is_some() { Stdio.piped() } else { Stdio.null() }).stdout(Stdio.piped()).stderr(Stdio.piped())
+        let mut child = command.spawn().map_err(|error| format!("cannot run git: {error}"))?
+        if let Some(input) = input:
+            child.stdin.take().unwrap().write_all(input).map_err(|error| error.to_string())?
+        let output = child.wait_with_output().map_err(|error| error.to_string())?
+        if !output.status.success():
+            return Err(format!("git {args.join(\" \")}: {String.from_utf8_lossy(&output.stderr).trim()}"))
+        Ok(output.stdout)
+
+    fn run(&self, args: &[&str]) -> Result[String, String] = self.output(args, None).map(|bytes| String.from_utf8_lossy(&bytes).trim_end().to_string())
+
+    fn lines(&self, args: &[&str]) -> Result[Vec[String], String] = self.run(args).map(|text| text.lines().map(str.to_string).collect())
+
+struct Stripped:
+    message: String
+    removed: Vec[String]
+
+/// Remove the lines of the last paragraph that match a pattern, if that paragraph is a trailer block.
+/// Lines keep their own line ends, so LF, CRLF and mixed messages change only where a line is removed.
+fn strip_trailers(message: &str, patterns: &[Regex]) -> Stripped:
+    let unchanged = || Stripped{ message: message.to_string(), removed: Vec.new() }
+    let trailer = Regex.new(r"^([A-Za-z0-9][A-Za-z0-9-]*:|\(cherry picked from commit |\s)").unwrap()
+    let lines: Vec[&str] = message.split_inclusive('\n').collect()
+    let last_text = |lines: &[&str]| lines.iter().rposition(|line| !line.trim_ascii().is_empty()).map_or(0, |at| at + 1)
+    let end = last_text(&lines)
+    let Some(gap) = lines[..end].iter().rposition(|line| line.trim_ascii().is_empty()) else:
+        return unchanged()
+    let block = &lines[gap + 1..end]
+    if !block.iter().all(|line| trailer.is_match(line)):
+        return unchanged()
+    let mut kept = Vec.new()
+    let mut removed = Vec.new()
+    let mut dropping = false
+    for line in block:
+        let continuation = line.starts_with([' ', '\t'])
+        dropping = if continuation { dropping } else { patterns.iter().any(|pattern| pattern.is_match(line)) }
+        if dropping { removed.push(line.trim_end_matches(['\r', '\n']).to_string()) } else { kept.push(*line) }
+    if removed.is_empty():
+        return unchanged()
+    let head = lines[..last_text(&lines[..gap])].concat()
+    if head.is_empty():
+        return unchanged()
+    let message = if kept.is_empty() { head } else { format!("{head}{lines[gap]}{kept.concat()}") }
+    Stripped{ message, removed }
+
+/// Point the parent headers at rewritten commits, drop signatures, and replace the message.
+/// Works on bytes, so a header or message in another encoding stays as it is.
+fn rewrite_object(header: &[u8], parents: &HashMap[String, String], message: &[u8]) -> Vec[u8]:
+    let mut object = Vec.new()
+    let mut in_signature = false
+    for line in header.split(|byte| *byte == b'\n'):
+        if line.starts_with(b" ") && in_signature:
+            continue
+        in_signature = line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 ")
+        if in_signature:
+            continue
+        let parent = line
+            .strip_prefix(b"parent ")
+            .and_then(|parent| parents.get(String.from_utf8_lossy(parent).as_ref()))
+        match parent:
+            Some(parent) => object.extend_from_slice(format!("parent {parent}").as_bytes())
+            None => object.extend_from_slice(line)
+        object.push(b'\n')
+    object.push(b'\n')
+    object.extend_from_slice(message)
+    object
+
+fn patterns(cli: &Cli) -> Result[Vec[Regex], String]:
+    let defaults = [
+        (ASSISTED_BY, cli.keep_assisted_by),
+        (AI_CO_AUTHOR, cli.keep_co_authored_by),
+    ]
+    defaults
+        .into_iter()
+        .filter(|(_, keep)| !keep)
+        .map(|(pattern, _)| pattern)
+        .chain(cli.extra.iter().map(String.as_str))
+        .map(|pattern| {
+            Regex.new(&format!("(?i){pattern}"))
+                .map_err(|error| format!("bad --match {pattern:?}: {error}"))
+        })
+        .collect()
+
+#[derive(Debug)]
+struct Report:
+    old_head: String
+    new_head: String
+    changed: usize
+
+fn run(cli: &Cli) -> Result[Report, String]:
+    let git = Git {
+        dir: cli.dir.clone(),
+    }
+    let patterns = patterns(cli)?
+    let old_head = git.run(&["rev-parse", "--verify", "HEAD"])?
+    let commits = match &cli.base:
+        _ if cli.root => git.lines(&["rev-list", "--reverse", "--topo-order", "HEAD"])?
+        Some(base) => git.lines(&[
+            "rev-list",
+            "--reverse",
+            "--topo-order",
+            &format!("{base}..HEAD"),
+        ])?
+        None => vec![old_head.clone()]
+    let color = cli.color == ColorMode::Always
+        || (cli.color == ColorMode::Auto && std::io::stdout().is_terminal())
+    let paint = |text: &str, code: &str| {
+        if color:
+            format!("\x1b[{code}m{text}\x1b[0m")
+        else:
+            text.to_string()
+
+    let mut parents: HashMap[String, String] = HashMap::new()
+    let mut changed = 0
+    for sha in &commits:
+        let raw = git.output(&["cat-file", "commit", sha], None)?
+        let split = raw
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .unwrap_or(raw.len())
+        let (header, message) = (&raw[..split], raw.get(split + 2..).unwrap_or_default())
+        // Read a non-UTF-8 message as latin1: one char per byte, so trailers match and the bytes round-trip.
+        let utf8 = std::str::from_utf8(message).is_ok()
+        let text: String = if utf8:
+            String::from_utf8_lossy(message).into_owned()
+        else:
+            message.iter().map(|byte| *byte as char).collect()
+        let stripped = strip_trailers(&text, &patterns)
+        let parent_moved = header
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| line.strip_prefix(b"parent "))
+            .any(|parent| parents.contains_key(String::from_utf8_lossy(parent).as_ref()))
+        if stripped.removed.is_empty() && !parent_moved:
+            continue
+        // A stripped commit in a merged side branch need not descend from an earlier one, so check each.
+        if !stripped.removed.is_empty():
+            let remotes = git.lines(&[
+                "for-each-ref",
+                "--contains",
+                sha,
+                "--format=%(refname:short)",
+                "refs/remotes",
+            ])?
+            if !remotes.is_empty() && !cli.force:
+                eprintln!("warning: {&sha[..10]} is already on {remotes.join(", ")}; a rewrite needs --allow-pushed")
+            else if !remotes.is_empty() && !cli.allow_pushed:
+                return Err(format!("{&sha[..10]} is already on {remotes.join(", ")}; pass --allow-pushed to rewrite it"))
+        let new_message: Vec[u8] = if stripped.removed.is_empty():
+            message.to_vec()
+        else if utf8:
+            stripped.message.clone().into_bytes()
+        else:
+            stripped.message.chars().map(|char| char as u8).collect()
+        let new_sha = if cli.force:
+            String::from_utf8_lossy(&git.output(
+                &["hash-object", "-t", "commit", "-w", "--stdin"],
+                Some(&rewrite_object(header, &parents, &new_message)),
+            )?)
+            .trim()
+            .to_string()
+        else:
+            sha.clone()
+        parents.insert(sha.clone(), new_sha.clone())
+        if stripped.removed.is_empty():
+            continue
+        changed += 1
+        let arrow = if cli.force:
+            format!(" -> {paint(&new_sha[..10], "33")}")
+        else:
+            String::new()
+        println!("{paint(&sha[..10], "33")}{arrow} {text.lines().next().unwrap_or_default()}")
+        for line in &stripped.removed:
+            let removed = format!("- {line}")
+            println!("    {paint(&removed, "31")}")
+
+    let new_head = parents
+        .get(&old_head)
+        .cloned()
+        .unwrap_or_else(|| old_head.clone())
+    if cli.force && new_head != old_head:
+        git.run(&[
+            "update-ref",
+            "-m",
+            "strip-ai-trailers",
+            "HEAD",
+            &new_head,
+            &old_head,
+        ])?
+    Ok(Report {
+        old_head,
+        new_head,
+        changed,
+    })
+
+fn main():
+    let cli = Cli::parse()
+    match run(&cli):
+        Ok(report) if report.changed == 0 => println!("no trailers to remove")
+        Ok(report) if !cli.force => println!("{report.changed} commit(s) would change; pass --force to rewrite them")
+        Ok(report) => println!("rewrote {report.changed} commit(s); HEAD {&report.old_head[..10]} -> {&report.new_head[..10]}; undo: git update-ref HEAD {report.old_head}")
+        Err(error) =>:
+            eprintln!("error: {error}")
+            std::process::exit(1)
+
+#[cfg(test)]
+mod tests:
+    use super::*
+    use std::ffi::OsStr
+    use std::os::unix::ffi::OsStrExt
+    use std::path::Path
+
+    fn default_patterns() -> Vec[Regex]:
+        patterns(&Cli::parse_from(["x"])).unwrap()
+
+    /// Run git in a fixture repository without the caller's GIT_* variables or global config.
+    fn git_bytes(dir: &Path, args: &[&OsStr]) -> Vec[u8]:
+        let mut command = Command::new("git")
+        command
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Ada",
+                "-c",
+                "user.email=ada@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("GIT_")):
+            command.env_remove(name)
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+        let output = command.output().unwrap()
+        assert!(output.status.success(), "git {args:?}: {String::from_utf8_lossy(&output.stderr)}")
+        output.stdout
+
+    fn git(dir: &Path, args: &[&str]) -> String:
+        let args: Vec[&OsStr] = args.iter().map(OsStr::new).collect()
+        String::from_utf8_lossy(&git_bytes(dir, &args))
+            .trim_end()
+            .to_string()
+
+    /// Commit a change to `file` with `message` and return the new SHA.
+    fn commit(dir: &Path, message: &str) -> String:
+        std::fs::write(dir.join("file"), message).unwrap()
+        git(dir, &["add", "file"])
+        git(dir, &["commit", "-q", "--cleanup=verbatim", "-m", message])
+        git(dir, &["rev-parse", "HEAD"])
+
+    /// Make a repository with commits A (plain), B (Assisted-by + Claude) and C (human co-author only).
+    fn fixture() -> (tempfile::TempDir, Vec[String]):
+        let dir = tempfile::tempdir().unwrap()
+        git(dir.path(), &["init", "-q", "-b", "main"])
+        let messages = [
+            "feat: a\n",
+            "feat: b\n\nAssisted-by: claude-code:claude-opus-5-5\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n",
+            "feat: c\n\nCo-authored-by: Bob <bob@example.com>\n",
+        ]
+        let shas = messages
+            .iter()
+            .map(|message| commit(dir.path(), message))
+            .collect()
+        (dir, shas)
+
+    fn cli(dir: &Path, args: &[&str]) -> Cli:
+        Cli::parse_from(["x", "-C", dir.to_str().unwrap()].iter().chain(args))
+
+    /// "feat: b" + Assisted-by + Claude co-author + human co-author keeps only the human co-author.
+    #[test]
+    fn strip_trailers_keeps_human_co_authors():
+        let message = "feat: b\n\nAssisted-by: x\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Bob <bob@example.com>\n"
+        let stripped = strip_trailers(message, &default_patterns())
+        assert_eq!(
+            stripped.message,
+            "feat: b\n\nCo-authored-by: Bob <bob@example.com>\n"
+        )
+        assert_eq!(stripped.removed.len(), 2)
+
+    /// People are kept, even "Devin Cursor" or a staff address at anthropic.com; bot and agent addresses go.
+    #[test]
+    fn strip_trailers_matches_ai_addresses_only():
+        let message = "feat: b\n\nCo-authored-by: Devin Cursor <devin@gemini.example>\nCo-authored-by: Jane <jane@anthropic.com>\nCo-authored-by: x[bot] <1+x[bot]@users.noreply.github.com>\nCo-authored-by: aider (gpt-4o) <noreply@aider.chat>\n"
+        assert_eq!(
+            strip_trailers(message, &default_patterns()).message,
+            "feat: b\n\nCo-authored-by: Devin Cursor <devin@gemini.example>\nCo-authored-by: Jane <jane@anthropic.com>\n"
+        )
+
+    /// A trailer block with only AI trailers disappears with every blank line before it: "feat: b\n".
+    #[test]
+    fn strip_trailers_drops_an_emptied_trailer_block():
+        assert_eq!(
+            strip_trailers("feat: b\n\nAssisted-by: x\n", &default_patterns()).message,
+            "feat: b\n"
+        )
+        assert_eq!(
+            strip_trailers("feat: b\n\n\nAssisted-by:x\n", &default_patterns()).message,
+            "feat: b\n"
+        )
+        // Trailing spaces before the block (a Markdown line break) stay.
+        assert_eq!(
+            strip_trailers(
+                "feat: b\n\nbreak  \n\nAssisted-by: x\n",
+                &default_patterns()
+            )
+            .message,
+            "feat: b\n\nbreak  \n"
+        )
+        // A whitespace-only line counts as blank, as in git.
+        assert_eq!(
+            strip_trailers("feat: b\n\n  \n\nAssisted-by: x\n", &default_patterns()).message,
+            "feat: b\n"
+        )
+
+    /// A CRLF message loses its trailer and keeps CRLF line ends; a mixed LF and CRLF message keeps its LF.
+    #[test]
+    fn strip_trailers_keeps_crlf():
+        let message = "feat: b\r\n\r\nAssisted-by: x\r\nCo-authored-by: Bob <bob@example.com>\r\n"
+        assert_eq!(
+            strip_trailers(message, &default_patterns()).message,
+            "feat: b\r\n\r\nCo-authored-by: Bob <bob@example.com>\r\n"
+        )
+        let strip = |message: &str| strip_trailers(message, &default_patterns()).message
+        assert_eq!(
+            strip("feat: b\n\nbody\r\n\r\nAssisted-by: x\r\n"),
+            "feat: b\n\nbody\r\n"
+        )
+        assert_eq!(
+            strip("feat\n\nAssisted-by: x\r\nCo-authored-by: Bob <b@e>\r\n"),
+            "feat\n\nCo-authored-by: Bob <b@e>\r\n"
+        )
+
+    /// Prose that only quotes a trailer is not a trailer block, so the message stays byte for byte.
+    #[test]
+    fn strip_trailers_keeps_prose_that_quotes_a_trailer():
+        let message = "docs: x\n\nDo not write\nCo-authored-by: Claude <noreply@anthropic.com>\n"
+        assert_eq!(
+            strip_trailers(message, &default_patterns()).message,
+            message
+        )
+        assert_eq!(
+            strip_trailers("feat: x\n", &default_patterns()).message,
+            "feat: x\n"
+        )
+
+    /// --keep-assisted-by and --keep-co-authored-by each leave their trailer in place.
+    #[test]
+    fn patterns_honour_keep_flags():
+        let message = "feat: b\n\nAssisted-by: x\nCo-authored-by: Claude <noreply@anthropic.com>\n"
+        let strip = |flag: &str| {
+            strip_trailers(message, &patterns(&Cli::parse_from(["x", flag])).unwrap()).message
+        assert_eq!(strip("--keep-assisted-by"), "feat: b\n\nAssisted-by: x\n")
+        assert_eq!(
+            strip("--keep-co-authored-by"),
+            "feat: b\n\nCo-authored-by: Claude <noreply@anthropic.com>\n"
+        )
+
+    /// A gpgsig header and its continuation lines are dropped; the mapped parent is replaced.
+    #[test]
+    fn rewrite_object_maps_parents_and_drops_signatures():
+        let header =
+            b"tree t\nparent p1\nauthor \xe9\ncommitter c\ngpgsig -----BEGIN\n line\n -----END"
+        let parents = HashMap::from([("p1".to_string(), "n1".to_string())])
+        assert_eq!(
+            rewrite_object(header, &parents, b"m\n"),
+            b"tree t\nparent n1\nauthor \xe9\ncommitter c\n\nm\n"
+        )
+
+    /// Without --force, B is reported and HEAD stays at C.
+    #[test]
+    fn run_without_force_keeps_head():
+        let (dir, shas) = fixture()
+        assert_eq!(run(&cli(dir.path(), &["--root"])).unwrap().changed, 1)
+        assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), shas[2])
+
+    /// Rewriting A..HEAD changes B's message, re-parents C, and keeps trees, author dates and A.
+    #[test]
+    fn run_rewrites_the_range_and_keeps_trees():
+        let (dir, shas) = fixture()
+        assert_eq!(run(&cli(dir.path(), &["-f", &shas[0]])).unwrap().changed, 1)
+        let log = git(dir.path(), &["log", "--format=%B%x00%ad", "--date=raw"])
+        let old_log = git(
+            dir.path(),
+            &["log", "--format=%B%x00%ad", "--date=raw", &shas[2]],
+        )
+        assert_eq!(log, old_log.replace("\n\nAssisted-by: claude-code:claude-opus-5-5\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>", ""))
+        assert_eq!(
+            git(dir.path(), &["rev-parse", "HEAD^{tree}"]),
+            git(dir.path(), &["rev-parse", &format!("{shas[2]}^{{tree}}")])
+        )
+        assert_eq!(git(dir.path(), &["rev-parse", "HEAD~2"]), shas[0])
+        assert_eq!(
+            git(dir.path(), &["symbolic-ref", "HEAD"]),
+            "refs/heads/main"
+        )
+
+    /// A latin1 commit "caf\xe9" + Assisted-by after B loses the trailer and keeps its other bytes.
+    #[test]
+    fn run_strips_non_utf8_messages():
+        let (dir, shas) = fixture()
+        std::fs::write(dir.path().join("file"), "latin1").unwrap()
+        git(dir.path(), &["add", "file"])
+        let message = OsStr::from_bytes(b"caf\xe9\n\nAssisted-by: x")
+        git_bytes(
+            dir.path(),
+            &[
+                OsStr::new("-c"),
+                OsStr::new("i18n.commitEncoding=latin1"),
+                OsStr::new("commit"),
+                OsStr::new("-q"),
+                OsStr::new("-m"),
+                message,
+            ],
+        )
+        assert_eq!(run(&cli(dir.path(), &["-f", &shas[0]])).unwrap().changed, 2)
+        assert!(
+            git_bytes(
+                dir.path(),
+                &[
+                    OsStr::new("cat-file"),
+                    OsStr::new("commit"),
+                    OsStr::new("HEAD")
+                ]
+            )
+            .ends_with(b"\n\ncaf\xe9\n")
+        )
+
+    /// A `git replace` of B with a fake commit must not leak into the rewrite: the result is a, b, c.
+    #[test]
+    fn run_ignores_replace_refs():
+        let (dir, shas) = fixture()
+        let fake = git(
+            dir.path(),
+            &[
+                "commit-tree",
+                "-m",
+                "fake\n\nAssisted-by: x",
+                &format!("{shas[0]}^{{tree}}"),
+            ],
+        )
+        git(dir.path(), &["replace", &shas[1], &fake])
+        assert_eq!(run(&cli(dir.path(), &["-f", &shas[0]])).unwrap().changed, 1)
+        assert_eq!(
+            git(dir.path(), &["--no-replace-objects", "log", "--format=%s"]),
+            "feat: c\nfeat: b\nfeat: a"
+        )
+
+    /// B on origin/main blocks --force unless --allow-pushed is given.
+    #[test]
+    fn run_refuses_pushed_commits_without_allow_pushed():
+        let (dir, shas) = fixture()
+        git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", &shas[1]],
+        )
+        assert!(
+            run(&cli(dir.path(), &["-f", &shas[0]]))
+                .unwrap_err()
+                .contains("origin/main")
+        )
+        assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), shas[2])
+        assert_eq!(
+            run(&cli(dir.path(), &["-f", "--allow-pushed", &shas[0]]))
+                .unwrap()
+                .changed,
+            1
+        )
+
+    /// A pushed side branch merged after an unpushed stripped commit still blocks --force.
+    #[test]
+    fn run_refuses_a_pushed_merged_branch():
+        let (dir, shas) = fixture()
+        git(dir.path(), &["switch", "-q", "-c", "side", &shas[0]])
+        std::fs::write(dir.path().join("side"), "side").unwrap()
+        git(dir.path(), &["add", "side"])
+        git(
+            dir.path(),
+            &["commit", "-q", "-m", "feat: side\n\nAssisted-by: x"],
+        )
+        git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/side", "HEAD"],
+        )
+        git(dir.path(), &["switch", "-q", "main"])
+        git(
+            dir.path(),
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        )
+        assert!(
+            run(&cli(dir.path(), &["-f", &shas[0]]))
+                .unwrap_err()
+                .contains("origin/side")
+        )
