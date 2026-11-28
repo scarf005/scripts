@@ -401,6 +401,11 @@ focus_konsole_panel() {
   local session_id
   local switched=0
 
+  if use_zellij_client_konsole; then
+    service="$KONSOLE_DBUS_SERVICE"
+    window="$KONSOLE_DBUS_WINDOW"
+    session_path="$KONSOLE_DBUS_SESSION"
+  fi
   session_id="${session_path#/Sessions/}"
 
   if [[ "$session_id" =~ ^[0-9]+$ ]]; then
@@ -446,6 +451,30 @@ get_konsole_tab_name() {
     return 0
   fi
 
+  return 1
+}
+
+# Read KONSOLE_DBUS_* from a Konsole client attached to this zellij session. The values in a pane
+# come from the Konsole that started the zellij server, and that Konsole can be closed.
+use_zellij_client_konsole() {
+  [[ -n "${ZELLIJ_SESSION_NAME:-}" ]] || return 1
+
+  local pid prev arg
+  local -a client_args konsole_env
+  for pid in $(pgrep -x zellij); do
+    mapfile -d '' -t client_args < "/proc/$pid/cmdline" 2>/dev/null || continue
+    prev=""
+    for arg in "${client_args[@]:1}"; do
+      if [[ "$arg" == "$ZELLIJ_SESSION_NAME" ]] && [[ "$prev" =~ ^(a|attach|-s|--session)$ ]]; then
+        mapfile -t konsole_env < <(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -E '^KONSOLE_DBUS_(SERVICE|WINDOW|SESSION)=')
+        if [[ ${#konsole_env[@]} -eq 3 ]]; then
+          export "${konsole_env[@]}"
+          return 0
+        fi
+      fi
+      prev="$arg"
+    done
+  done
   return 1
 }
 
@@ -534,6 +563,7 @@ if [[ $# -ge 1 ]] && [[ "$1" == "--await-click" ]]; then
   exit 1
 fi
 
+use_zellij_client_konsole
 in_konsole=0
 if [[ -n "${KONSOLE_DBUS_SERVICE:-}" ]] && [[ -n "${KONSOLE_DBUS_WINDOW:-}" ]] && [[ -n "${KONSOLE_DBUS_SESSION:-}" ]]; then
   in_konsole=1
