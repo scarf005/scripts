@@ -496,8 +496,45 @@ send_clickable_notify() {
   if command -v timeout >/dev/null 2>&1 && [[ "$timeout_sec" -gt 0 ]]; then
     run_cmd timeout "${timeout_sec}s" notify-send --app-name "$app_name" --icon "preferences-desktop-notification-bell" --wait --expire-time "$timeout_ms" --action "default=$action_label" "$notify_title" "$notify_message"
   else
-    run_cmd notify-send --app-name "$app_name" --icon "preferences-desktop-notification-bell" --wait --expire-time "$timeout_ms" --action "default=$action_label" "$notify_title" "$notify_message"
+    run_cmd notify-send --app-name "$app_name" --icon "preferences-desktop-notification-bell" --wait --expire-time "$timeout_ms" --action "default=$action_label" "${print_id_arg[@]}" "$notify_title" "$notify_message"
   fi
+}
+
+# Plasma keeps a notification that has an action until the user or the sender closes it, and its
+# click listener waits until then. Each listener saves its notification ID and pane in this directory.
+# Before a listener shows a notification, close the notification of the same pane and of each closed
+# pane, so that their listeners exit.
+click_state_dir="${XDG_RUNTIME_DIR:-/tmp}/notify-click"
+print_id_arg=()
+
+click_target_alive() {
+  local kind="$1" a="$2" b="$3"
+  if [[ "$kind" == zellij ]]; then
+    run_cmd zellij --session "$a" action list-panes 2>/dev/null | grep -qw "terminal_$b"
+  else
+    run_cmd gdbus call --session --dest "$a" --object-path "$b" --method org.kde.konsole.Session.processId >/dev/null 2>&1
+  fi
+}
+
+close_stale_notifications() {
+  local file id kind a b
+  for file in "$click_state_dir"/*; do
+    [[ -f "$file" ]] || continue
+    { read -r id; read -r kind; read -r a; read -r b; } < "$file"
+    if [[ "$file" == "$click_state" ]] || ! click_target_alive "$kind" "$a" "$b"; then
+      run_cmd gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+        --method org.freedesktop.Notifications.CloseNotification "$id" >/dev/null 2>&1
+      rm -f "$file"
+    fi
+  done
+}
+
+# Save the ID that notify-send --print-id prints first, then pass the action name through.
+remember_notification() {
+  local id
+  read -r id || return 0
+  printf '%s\n' "$id" "${click_target[@]}" > "$click_state"
+  cat
 }
 
 spawn_persistent_click_listener() {
@@ -543,7 +580,18 @@ if [[ $# -ge 1 ]] && [[ "$1" == "--await-click" ]]; then
     exit 1
   fi
 
-  action="$(send_clickable_notify "$click_timeout_ms" 0 "$click_title" "$click_message")"
+  if [[ -n "${ZELLIJ_SESSION_NAME:-}" ]] && [[ -n "${ZELLIJ_PANE_ID:-}" ]]; then
+    click_target=(zellij "$ZELLIJ_SESSION_NAME" "$ZELLIJ_PANE_ID")
+  else
+    click_target=(konsole "$click_service" "$click_session")
+  fi
+  click_state_name="${click_target[*]}"
+  click_state="$click_state_dir/${click_state_name//[^A-Za-z0-9._-]/_}"
+  mkdir -p "$click_state_dir"
+  close_stale_notifications
+
+  print_id_arg=(--print-id)
+  action="$(set -o pipefail; send_clickable_notify "$click_timeout_ms" 0 "$click_title" "$click_message" | remember_notification)"
   action_status=$?
   if [[ $action_status -eq 0 ]]; then
     if [[ "$action" == "default" ]]; then
