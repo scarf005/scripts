@@ -2,6 +2,7 @@
 # Rebase my open Cataclysm-BN PRs that GitHub marks CONFLICTING onto their base, then force-push them.
 # Move PRs stacked on a rebased PR onto its new head.
 # Resolve conflicts with claude -p: try sonnet first, then opus. Push with a lease from this script.
+# For the other PRs, rerun failed CI jobs that show a GitHub runner error.
 set -euo pipefail
 
 readonly repo="$HOME/repo/cata/Cataclysm-BN"
@@ -9,6 +10,8 @@ readonly base_repo="cataclysmbn/Cataclysm-BN"
 readonly state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bn-pr-rebase"
 readonly work_dir="${XDG_CACHE_HOME:-$HOME/.cache}/bn-pr-rebase"
 readonly models=(sonnet opus)
+readonly runner_errors='hosted runner lost communication|was not acquired by Runner|runner has received a shutdown signal'
+readonly max_run_attempts=3
 
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
@@ -104,6 +107,31 @@ rebase_pr() {
 	((ok))
 }
 
+# Rerun the failed jobs of each finished CI run of PR when every failed job of the run shows a runner error.
+rerun_runner_failures() {
+	local pr=$1 link run job text status attempt
+	local -A runner_only=()
+	while read -r link; do
+		[[ "$link" =~ /actions/runs/([0-9]+)/job/([0-9]+) ]] || continue
+		run=${BASH_REMATCH[1]} job=${BASH_REMATCH[2]}
+		[[ "${runner_only[$run]-1}" == 1 ]] || continue
+		text=$(gh api "repos/$base_repo/check-runs/$job/annotations" --jq '.[].message' 2>/dev/null || true)
+		text+=$'\n'$(gh api "repos/$base_repo/actions/jobs/$job/logs" 2>/dev/null | tail -n 20 || true)
+		rg -q "$runner_errors" <<<"$text" && runner_only[$run]=1 || runner_only[$run]=0
+	done < <(gh pr checks "$pr" -R "$base_repo" --json bucket,link --jq '.[] | select(.bucket == "fail") | .link' || true)
+	for run in "${!runner_only[@]}"; do
+		((runner_only[$run])) || continue
+		read -r status attempt < <(gh run view "$run" -R "$base_repo" --json status,attempt --jq '"\(.status) \(.attempt)"') || continue
+		if [[ "$status" != completed ]]; then
+			log "#$pr: run $run has a runner failure, rerunning after it ends"
+		elif ((attempt >= max_run_attempts)); then
+			log "#$pr: run $run failed on the runner in attempt $attempt, not rerunning"
+		elif gh run rerun "$run" -R "$base_repo" --failed </dev/null; then
+			log "#$pr: reran failed jobs of run $run after a runner failure"
+		fi
+	done
+}
+
 # Move every open PR based on BRANCH from its old parent head onto the new one, then its own children.
 restack() {
 	local branch=$1 old=$2 new=$3 pr child base head_url
@@ -124,7 +152,10 @@ prs=$(gh pr list -R "$base_repo" --author @me --state open --limit 100 \
 
 failed=0
 while IFS=$'\t' read -r -u 3 pr branch base head_url mergeable; do
-	[[ "$mergeable" == CONFLICTING ]] || continue
+	if [[ "$mergeable" != CONFLICTING ]]; then
+		rerun_runner_failures "$pr"
+		continue
+	fi
 	git fetch --quiet upstream "$base"
 	if rebase_pr "$pr" "$branch" "$head_url" "$(git rev-parse "upstream/$base")"; then
 		restack "$branch" "$old_oid" "$new_oid"
