@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Rebase my open Cataclysm-BN PRs that GitHub marks CONFLICTING onto their base, then force-push them.
+# Move PRs stacked on a rebased PR onto its new head.
+# Resolve conflicts with claude -p: try sonnet first, then opus. Push with a lease from this script.
+set -euo pipefail
+
+readonly repo="$HOME/repo/cata/Cataclysm-BN"
+readonly base_repo="cataclysmbn/Cataclysm-BN"
+readonly state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bn-pr-rebase"
+readonly work_dir="${XDG_CACHE_HOME:-$HOME/.cache}/bn-pr-rebase"
+readonly models=(sonnet opus)
+
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
+
+log() { printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*"; }
+notify_user() { notify --app-name bn-pr-rebase --click "$1" "$2" "$3" || true; }
+
+# Return true while the rebase is unfinished, the tree is dirty, or the PR diff has conflict markers.
+conflict_left() {
+	[[ -e "$(git rev-parse --git-path rebase-merge)" || -e "$(git rev-parse --git-path rebase-apply)" ]] && return 0
+	git diff --quiet HEAD || return 0
+	git diff "$1...HEAD" | rg -q '^\+(<<<<<<<|>>>>>>>)( |$)'
+}
+
+resolve_with_claude() {
+	local model=$1 pr=$2 branch=$3 onto=$4
+	log "#$pr: resolving conflicts with $model"
+	claude -p --model "$model" --no-session-persistence --permission-mode acceptEdits \
+		--allowedTools 'Read' 'Edit' 'Write' 'Glob' 'Grep' 'Bash(git *)' 'Bash(rg *)' 'Bash(fd *)' 'Bash(jq *)' \
+		--disallowedTools 'Bash(git push *)' 'Bash(git reset *)' 'Bash(git rebase --abort*)' 'Bash(git worktree *)' \
+		<<-EOF || true
+			You are in a detached git worktree of Cataclysm-BN during a rebase of PR #$pr (branch $branch) onto
+			commit $onto. Finish the rebase so every PR commit keeps its intent on top of the new base.
+			1. Run \`git status\`. For each conflicted file, read both sides and the recent base commits that touched it
+			   (\`git log -5 -p $onto -- <file>\`).
+			2. Keep both the base change and the PR change. Never drop base code.
+			3. \`git add\` the files and run \`GIT_EDITOR=true git rebase --continue\`. Repeat until the rebase ends.
+			4. Confirm that \`git diff $onto...HEAD | rg '^\+(<<<<<<<|>>>>>>>)'\` prints nothing.
+			Do not push, reset, abort, or edit commit messages. If a conflict cannot be resolved safely, stop and say why.
+		EOF
+}
+
+# rebase_pr PR BRANCH HEAD_URL ONTO [UPSTREAM]: rebase the commits of the remote head after UPSTREAM
+# (default ONTO) onto ONTO and push them. Set old_oid and new_oid.
+rebase_pr() {
+	local pr=$1 branch=$2 head_url=$3 onto=$4 upstream=${5:-$4}
+	local wt="$work_dir/pr-$pr" url="https://github.com/$base_repo/pull/$pr" key ok=0
+	git fetch --quiet "$head_url" "refs/heads/$branch"
+	old_oid=$(git rev-parse FETCH_HEAD)
+	key="$old_oid $onto"
+	if [[ -f "$state_dir/$pr" && "$(<"$state_dir/$pr")" == "$key" ]]; then
+		log "#$pr: skipping, this head and base failed before"
+		return 1
+	fi
+
+	[[ -e "$wt" ]] && git worktree remove --force "$wt"
+	git worktree add --quiet --detach "$wt" "$old_oid"
+	(
+		cd "$wt"
+		if git rebase --quiet --onto "$onto" "$upstream"; then
+			log "#$pr: rebased without conflicts"
+			exit 0
+		fi
+		for model in "${models[@]}"; do
+			resolve_with_claude "$model" "$pr" "$branch" "$onto"
+			conflict_left "$onto" || exit 0
+			log "#$pr: rebase unfinished after $model"
+		done
+		exit 1
+	) && git -C "$wt" merge-base --is-ancestor "$onto" HEAD && ok=1
+
+	new_oid=$(git -C "$wt" rev-parse HEAD)
+	if ((ok)) && ! git -C "$wt" push --quiet --force-with-lease="refs/heads/$branch:$old_oid" "$head_url" "HEAD:refs/heads/$branch"; then
+		log "#$pr: push rejected, retrying next run"
+		ok=0 failed=1
+	elif ((ok)); then
+		log "#$pr: pushed $old_oid -> $new_oid"
+		if [[ "$(git rev-parse --verify --quiet "refs/heads/$branch")" == "$old_oid" ]]; then
+			git branch -f "$branch" "$new_oid" 2>/dev/null || log "#$pr: local branch $branch is checked out, left at $old_oid"
+		fi
+		: >"$state_dir/$pr"
+		notify_user "$url" "PR #$pr rebased" "$branch onto ${onto:0:10}"
+	else
+		git -C "$wt" rebase --abort 2>/dev/null || true
+		printf '%s\n' "$key" >"$state_dir/$pr"
+		failed=1
+		log "#$pr: rebase failed, retrying after the head or base changes"
+		notify_user "$url" "PR #$pr rebase failed" "journalctl --user -u bn-pr-rebase"
+	fi
+	git worktree remove --force "$wt"
+	((ok))
+}
+
+# Move every open PR based on BRANCH from its old parent head onto the new one, then its own children.
+restack() {
+	local branch=$1 old=$2 new=$3 pr child base head_url
+	while IFS=$'\t' read -r -u 3 pr child base head_url _; do
+		[[ "$base" == "$branch" ]] || continue
+		rebase_pr "$pr" "$child" "$head_url" "$new" "$old" && restack "$child" "$old_oid" "$new_oid"
+	done 3<<<"$prs"
+}
+
+mkdir -p "$state_dir" "$work_dir"
+exec 9>"$state_dir/lock"
+flock -n 9 || { log "skipping, another run is active"; exit 0; }
+cd "$repo"
+
+prs=$(gh pr list -R "$base_repo" --author @me --state open --limit 100 \
+	--json number,headRefName,baseRefName,headRepository,headRepositoryOwner,mergeable \
+	--jq '.[] | [.number, .headRefName, .baseRefName, "https://github.com/\(.headRepositoryOwner.login)/\(.headRepository.name).git", .mergeable] | @tsv')
+
+failed=0
+while IFS=$'\t' read -r -u 3 pr branch base head_url mergeable; do
+	[[ "$mergeable" == CONFLICTING ]] || continue
+	git fetch --quiet upstream "$base"
+	if rebase_pr "$pr" "$branch" "$head_url" "$(git rev-parse "upstream/$base")"; then
+		restack "$branch" "$old_oid" "$new_oid"
+	fi
+done 3<<<"$prs"
+log "done"
+exit "$failed"
