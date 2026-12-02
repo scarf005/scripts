@@ -23,6 +23,20 @@ conflict_left() {
 	git diff "$1...HEAD" | rg -q '^\+(<<<<<<<|>>>>>>>)( |$)'
 }
 
+# Move a local branch that still points at the old PR head to the new head. In a worktree that has the
+# branch checked out, use reset --keep to keep local changes. Leave the branch if a local change touches a rebased file.
+sync_local_branch() {
+	local pr=$1 branch=$2 old=$3 new=$4 wt
+	[[ "$(git rev-parse --verify --quiet "refs/heads/$branch")" == "$old" ]] || return 0
+	wt=$(git worktree list --porcelain | awk -v b="branch refs/heads/$branch" '/^worktree /{w=substr($0, 10)} $0 == b {print w}')
+	if [[ -z "$wt" ]]; then
+		git branch -f "$branch" "$new"
+	elif ! git -C "$wt" reset --quiet --keep "$new"; then
+		log "#$pr: local changes in $wt touch rebased files, left $branch at $old"
+		notify_user "https://github.com/$base_repo/pull/$pr" "PR #$pr: local branch not moved" "$wt has local changes in rebased files"
+	fi
+}
+
 resolve_with_claude() {
 	local model=$1 pr=$2 branch=$3 onto=$4
 	log "#$pr: resolving conflicts with $model"
@@ -76,9 +90,7 @@ rebase_pr() {
 		ok=0 failed=1
 	elif ((ok)); then
 		log "#$pr: pushed $old_oid -> $new_oid"
-		if [[ "$(git rev-parse --verify --quiet "refs/heads/$branch")" == "$old_oid" ]]; then
-			git branch -f "$branch" "$new_oid" 2>/dev/null || log "#$pr: local branch $branch is checked out, left at $old_oid"
-		fi
+		sync_local_branch "$pr" "$branch" "$old_oid" "$new_oid"
 		: >"$state_dir/$pr"
 		notify_user "$url" "PR #$pr rebased" "$branch onto ${onto:0:10}"
 	else
