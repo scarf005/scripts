@@ -71,6 +71,11 @@ rebase_pr() {
 	local wt="$work_dir/pr-$pr" url="https://github.com/$base_repo/pull/$pr" key ok=0
 	git fetch --quiet "$head_url" "refs/heads/$branch" || return 1
 	old_oid=$(git rev-parse FETCH_HEAD)
+	# Move only the PR commits: start after the parent head saved by a failed restack, else after UPSTREAM, else ONTO,
+	# whichever the PR head still contains first.
+	for upstream in $(cat "$state_dir/parent-$pr" 2>/dev/null) "$upstream" "$onto"; do
+		git merge-base --is-ancestor "$upstream" "$old_oid" 2>/dev/null && break
+	done
 	key="$old_oid $onto"
 	if [[ -f "$state_dir/$pr" && "$(<"$state_dir/$pr")" == "$key" ]]; then
 		log "#$pr: skipping, this head and base failed before"
@@ -102,6 +107,7 @@ rebase_pr() {
 		log "#$pr: pushed $old_oid -> $new_oid"
 		sync_local_branch "$pr" "$branch" "$old_oid" "$new_oid"
 		: >"$state_dir/$pr"
+		: >"$state_dir/parent-$pr"
 		notify_user "$url" "PR #$pr rebased" "$branch onto ${onto:0:10}"
 	else
 		git -C "$wt" rebase --abort 2>/dev/null || true
@@ -346,7 +352,12 @@ restack() {
 	local branch=$1 old=$2 new=$3 pr child base head_url
 	while IFS=$'\t' read -r -u 3 pr child base head_url _; do
 		[[ "$base" == "$branch" ]] || continue
-		rebase_pr "$pr" "$child" "$head_url" "$new" "$old" && restack "$child" "$old_oid" "$new_oid"
+		if rebase_pr "$pr" "$child" "$head_url" "$new" "$old"; then
+			restack "$child" "$old_oid" "$new_oid"
+		elif [[ ! -s "$state_dir/parent-$pr" ]]; then
+			# Keep the parent head the child still sits on, so a later run moves only the child commits.
+			printf '%s\n' "$old" >"$state_dir/parent-$pr"
+		fi
 	done 3<<<"$prs"
 }
 
@@ -362,7 +373,8 @@ prs=$(gh pr list -R "$base_repo" --author @me --state open --limit 100 \
 
 failed=0
 while IFS=$'\t' read -r -u 3 pr branch base head_url mergeable; do
-	if [[ "$mergeable" != CONFLICTING ]]; then
+	parent=$(cat "$state_dir/parent-$pr" 2>/dev/null || true)
+	if [[ "$mergeable" != CONFLICTING && -z "$parent" ]]; then
 		fix_reviews "$pr" "$branch" "$base" "$head_url" || handle_ci_failures "$pr" "$branch" "$base" "$head_url"
 		continue
 	fi
