@@ -10,7 +10,8 @@ set -euo pipefail
 readonly base_repo="cataclysmbn/Cataclysm-BN"
 readonly repo="$HOME/repo/cata/Cataclysm-BN"
 readonly state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bn-pr-review"
-readonly wt="${XDG_CACHE_HOME:-$HOME/.cache}/bn-pr-review/worktree"
+# Keep the worktree under the ccache base_dir (~/repo), so that its builds get hits from the other BN builds.
+readonly wt="$repo-worktrees/bn-pr-review"
 readonly model="${BN_REVIEW_MODEL:-gemini-4-neon-high}"
 readonly days="${BN_REVIEW_DAYS:-7}" max_reviews="${BN_REVIEW_MAX:-5}"
 readonly ntfy="${BN_REVIEW_NTFY:-http://127.0.0.1:8080}" topic="${BN_REVIEW_TOPIC:-github}"
@@ -18,7 +19,6 @@ readonly post_topic="${BN_REVIEW_POST_TOPIC:-bn-review-post}"
 # Let the reviewer read the worktree and run read-only commands in the agy sandbox, but never post or edit.
 readonly agy_settings='{"permissions":{"deny":["write_file(*)","command(gh)","command(git push)","command(curl)","command(xh)"]}}'
 readonly build_lock="${XDG_RUNTIME_DIR:-/run/user/$UID}/bn-build.lock" verify_timeout="${BN_REVIEW_VERIFY_TIMEOUT:-3600}"
-readonly box_ccache="${XDG_CACHE_HOME:-$HOME/.cache}/bn-pr-review/ccache"
 readonly test_title='^test(\([^)]*\))?!?:' test_paths='^(tests|data/mods/TEST_DATA)/'
 readonly schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}'
 readonly verify_schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body","evidence"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"},"evidence":{"type":"string","minLength":1}}}}}}'
@@ -140,15 +140,17 @@ review_pr() {
 
 # box_test [CATCH2_ARGS...]: configure and build cata_test-tiles in the review worktree, then run it with the args.
 # Call it from the comment check as `bn-pr-review test "[vehicle]"`. Run every step in bwrap without network, with $HOME
-# and /run hidden, and with only the worktree (except its .git file) and a separate ccache directory writable, because
-# the code comes from the PR. With a writable .git file, the PR could point the next git command on the host at its own
-# config. Turn off Tracy and sound, because their sources need a download.
+# and /run hidden, and with only the worktree (except its .git file) writable, because the code comes from the PR. With
+# a writable .git file, the PR could point the next git command on the host at its own config. Use the ccache of the
+# other BN builds read-only, so that the PR cannot plant objects in their builds. Keep the build options of the other
+# builds, so that the cache keys match.
 box_test() {
 	local tools=() dir
 	[[ "$PWD" == "$wt" ]] || { echo "run bn-pr-review test in $wt" >&2; return 2; }
-	mkdir -p "$box_ccache"
-	# Bind read-only the build tools, libraries and toolchain file in $HOME that the local build uses.
-	for dir in "$repo/.git" ~/.local/bin ~/.local/lib ~/.local/lib64 ~/.local/include ~/.config/cmake \
+	# Bind read-only the ccache, build tools, libraries (Tracy is in ~/.local/share) and toolchain file in $HOME that
+	# the local build uses.
+	for dir in "$repo/.git" "$(ccache -k cache_dir)" ~/.local/bin ~/.local/lib ~/.local/lib64 ~/.local/include \
+		~/.local/share/include ~/.local/share/lib64 ~/.config/cmake \
 		"$(dirname "$(readlink -f "$(command -v ninja)")")"; do
 		tools+=(--ro-bind-try "$dir" "$dir")
 	done
@@ -156,11 +158,11 @@ box_test() {
 	exec 8>"$build_lock"
 	flock -w 900 8 || { echo "another build holds the build lock, try again later or quote code" >&2; return 1; }
 	bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs "$HOME" \
-		--bind "$wt" "$wt" --ro-bind "$wt/.git" "$wt/.git" --bind "$box_ccache" "$box_ccache" "${tools[@]}" \
-		--unshare-all --die-with-parent --chdir "$wt" --setenv CCACHE_DIR "$box_ccache" --setenv CCACHE_BASEDIR "$wt" \
+		--bind "$wt" "$wt" --ro-bind "$wt/.git" "$wt/.git" "${tools[@]}" \
+		--unshare-all --die-with-parent --chdir "$wt" --setenv CCACHE_READONLY 1 --setenv CCACHE_TEMPDIR /tmp \
 		--unsetenv WAYLAND_DISPLAY --unsetenv DISPLAY bash -c '
 			cmake --preset linux-full -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-				-U CMAKE_RUNTIME_OUTPUT_DIRECTORY -DUSE_TRACY=OFF -DSOUND=OFF -DCATA_CLANG_TIDY_PLUGIN=OFF >/dev/null &&
+				-U CMAKE_RUNTIME_OUTPUT_DIRECTORY -DTILES=ON -DCURSES=OFF >/dev/null &&
 				cmake --build out/build/linux-full --target cata_test-tiles &&
 				./out/build/linux-full/tests/cata_test-tiles -w NoTests "$@"' bash "$@"
 }
