@@ -82,7 +82,7 @@ rebase_pr() {
 	git worktree add --quiet --detach "$wt" "$old_oid" || return 1
 	(
 		cd "$wt" || exit 1
-		if git rebase --quiet --onto "$onto" "$upstream"; then
+		if git rebase --quiet --no-update-refs --onto "$onto" "$upstream"; then
 			log "#$pr: rebased without conflicts"
 			exit 0
 		fi
@@ -114,50 +114,74 @@ rebase_pr() {
 	((ok))
 }
 
-# fix_with_claude MODEL PR BRANCH BASE SUBJECT_FILE TASK: in the worktree at the cwd, let claude edit files for TASK.
+# fix_with_claude MODEL PR BRANCH BASE TARGET_FILE TASK: in the worktree at the cwd, let claude edit files for TASK.
 fix_with_claude() {
-	local model=$1 pr=$2 branch=$3 base=$4 subject_file=$5 task=$6
+	local model=$1 pr=$2 branch=$3 base=$4 target_file=$5 task=$6
 	claude -p --model "$model" --no-session-persistence --permission-mode acceptEdits --add-dir "$work_dir" \
 		--allowedTools 'Read' 'Edit' 'Write' 'Glob' 'Grep' 'Bash(git diff *)' 'Bash(git log *)' 'Bash(git show *)' \
-		'Bash(git status*)' 'Bash(rg *)' 'Bash(fd *)' 'Bash(jq *)' \
+		'Bash(git status*)' 'Bash(git blame *)' 'Bash(rg *)' 'Bash(fd *)' 'Bash(jq *)' \
+		'Bash(build-scripts/format-cpp.sh *)' \
 		<<-EOF || true
 			You are in a detached git worktree of Cataclysm-BN at the head of PR #$pr (branch $branch, base $base).
 			Read the PR changes with \`git diff upstream/$base...HEAD\`. Follow AGENTS.md.
 			$task
-			If you changed files, write one conventional commit subject for the change to $subject_file.
+			If you changed files:
+			1. Run \`build-scripts/format-cpp.sh <files>\` on each changed C++ file.
+			2. Write to $target_file the full hash of the last PR commit in \`upstream/$base..HEAD\` that changed the
+			   lines you changed (\`git log -L <start>,<end>:<file> upstream/$base..HEAD\`), never a commit by
+			   autofix-ci. The script folds your change into it.
 			Do not commit, push, reset, rebase, or check out. Do not build the game or run the test suite.
 		EOF
 }
 
-# push_fix PR BRANCH BASE HEAD_URL WHAT TASK [STATE]: let claude change the PR head old_oid for TASK, then commit
-# and push the change. Append the pushed head to STATE. Return 0 after a push.
+# fold_target WT TARGET_FILE FORK_POINT: print the commit named in TARGET_FILE if a fixup! commit can fold into it:
+# a commit in FORK_POINT..HEAD of WT whose subject no other commit there has, in a range without merges.
+fold_target() {
+	local wt=$1 target_file=$2 fork_point=$3 target
+	target=$(git -C "$wt" rev-parse --verify --quiet "$(head -n 1 "$target_file" | tr -d '` ')^{commit}") || return 1
+	git -C "$wt" merge-base --is-ancestor "$target" HEAD || return 1
+	! git -C "$wt" merge-base --is-ancestor "$target" "$fork_point" || return 1
+	[[ -z "$(git -C "$wt" rev-list --merges "$fork_point..HEAD")" ]] || return 1
+	[[ "$(git -C "$wt" log --format=%s "$fork_point..HEAD" | rg -cxF -- "$(git -C "$wt" log -1 --format=%s "$target")")" == 1 ]] ||
+		return 1
+	printf '%s\n' "$target"
+}
+
+# push_fix PR BRANCH BASE HEAD_URL WHAT TASK [STATE]: let claude change the PR head old_oid for TASK, fold the change
+# into the PR commit it belongs to, and push. Append the pushed head to STATE. Return 0 after a push.
 push_fix() {
-	local pr=$1 branch=$2 base=$3 head_url=$4 what=$5 task=$6 state=${7:-/dev/null} model pushed=0
-	local wt="$work_dir/pr-$pr" subject_file="$work_dir/pr-$pr-subject" url="https://github.com/$base_repo/pull/$pr"
+	local pr=$1 branch=$2 base=$3 head_url=$4 what=$5 task=$6 state=${7:-/dev/null} model pushed=0 target fork_point tree
+	local wt="$work_dir/pr-$pr" target_file="$work_dir/pr-$pr-target" url="https://github.com/$base_repo/pull/$pr"
 	git fetch --quiet upstream "$base" || return 1
 	[[ -e "$wt" ]] && git worktree remove --force "$wt"
 	git worktree prune
 	git worktree add --quiet --detach "$wt" "$old_oid" || return 1
+	fork_point=$(git merge-base "upstream/$base" "$old_oid")
 	for model in "${models[@]}"; do
 		git -C "$wt" reset --quiet --hard
 		git -C "$wt" clean -fdq
-		: >"$subject_file"
+		: >"$target_file"
 		log "#$pr: making a $what with $model"
-		(cd "$wt" && fix_with_claude "$model" "$pr" "$branch" "$base" "$subject_file" "$task")
-		[[ -s "$subject_file" ]] && ! git -C "$wt" diff --quiet && break
+		(cd "$wt" && fix_with_claude "$model" "$pr" "$branch" "$base" "$target_file" "$task")
+		target=$(fold_target "$wt" "$target_file" "$fork_point") && ! git -C "$wt" diff --quiet && break
+		target=
 	done
-	# Commit only tracked files. Keep scratch files from claude out of the PR.
-	if [[ -s "$subject_file" ]] && ! git -C "$wt" diff --quiet &&
-		git -C "$wt" add -u && git -C "$wt" commit --quiet -m "$(head -n 1 "$subject_file")" &&
+	# Commit only tracked files. Keep scratch files from claude out of the PR. Push only when the fixup! commit folds
+	# into its target and leaves the tree as it was.
+	if [[ -n "$target" ]] && git -C "$wt" add -u && git -C "$wt" commit --quiet --fixup="$target" &&
+		tree=$(git -C "$wt" rev-parse 'HEAD^{tree}') &&
+		GIT_SEQUENCE_EDITOR=: git -C "$wt" rebase --quiet -i --autosquash --no-update-refs "$fork_point" &&
+		[[ "$(git -C "$wt" rev-parse 'HEAD^{tree}')" == "$tree" ]] &&
 		git -C "$wt" push --quiet --force-with-lease="refs/heads/$branch:$old_oid" "$head_url" "HEAD:refs/heads/$branch"; then
 		new_oid=$(git -C "$wt" rev-parse HEAD)
 		printf '%s\n' "$new_oid" >>"$state"
-		log "#$pr: pushed $what $old_oid -> $new_oid"
+		log "#$pr: pushed $what $old_oid -> $new_oid, folded into ${target:0:10}"
 		sync_local_branch "$pr" "$branch" "$old_oid" "$new_oid"
-		notify_user "$url" "PR #$pr: $what pushed" "$(head -n 1 "$subject_file")"
+		notify_user "$url" "PR #$pr: $what pushed" "folded into $(git log -1 --format=%s "$target")"
 		pushed=1
 		restack "$branch" "$old_oid" "$new_oid"
 	else
+		git -C "$wt" rebase --abort 2>/dev/null || true
 		log "#$pr: no $what pushed for $old_oid"
 		notify_user "$url" "PR #$pr: no $what pushed" "journalctl --user -u bn-pr-rebase"
 	fi
