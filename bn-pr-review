@@ -91,7 +91,8 @@ review_pr() {
 				   for example a missing #include or a sibling pattern that the PR breaks.
 				   If the comment names a fix, check that the fix fits the code.
 				To build and run tests, run only \`bn-pr-review test "<Catch2 test name or [tag]>"\`. It configures and builds
-				cata_test-tiles of this worktree, then runs it with that filter. The first build takes long. Write files only in tests/.
+				cata_test-tiles of this worktree, then runs it with that filter. If it says that the build lock is busy, stop and return
+				an empty list. The check runs again later. Write files only in tests/.
 				For each kept comment, give the file path, the line number in the new file (an added or changed line inside a
 				diff hunk), the comment in English, and the evidence: the test and its relevant output, or the quoted lines.
 				Correct the line or the text of a comment when it is wrong. Return an empty list when no comment holds.
@@ -101,11 +102,18 @@ review_pr() {
 		# tests/, and commands to `bn-pr-review test`. Let one test command run for the whole check, because the first
 		# build is a full build.
 		status=0
+		printf 0 >"$state_dir/lock-busy"
 		out=$(cd "$wt" && BASH_DEFAULT_TIMEOUT_MS=$((verify_timeout * 1000)) BASH_MAX_TIMEOUT_MS=$((verify_timeout * 1000)) \
 			timeout -k 60 "$verify_timeout" claude -p --model opus --no-session-persistence \
 			--restricted --safe-mode --strict-mcp-config --tools Read,Grep,Glob,Write,Edit,Bash \
 			--allowedTools 'Write(./tests/**)' 'Edit(./tests/**)' 'Bash(bn-pr-review test *)' \
 			--output-format json --json-schema "$verify_schema" <<<"$prompt") || status=$?
+		# Without a test, opus drops a comment that only a test can prove. If the build lock was busy, retry the head in a
+		# later run instead of sending or approving a review without that comment.
+		if [[ "$(<"$state_dir/lock-busy")" == 1 ]]; then
+			log "build lock was busy during the comment check on #$pr, retrying in a later run"
+			return 2
+		fi
 		if ! jq -e '.is_error == false and (.structured_output.comments | type == "array")' <<<"$out" >/dev/null 2>&1; then
 			log "comment check failed on #$pr with status $status: $(jq -r '.result // empty' <<<"$out" 2>/dev/null | head -c 300)"
 			# Count a timeout or another failed result against the PR head. The main loop then skips the head after its
@@ -154,9 +162,13 @@ box_test() {
 		"$(dirname "$(readlink -f "$(command -v ninja)")")"; do
 		tools+=(--ro-bind-try "$dir" "$dir")
 	done
-	# Other BN builds share the lock. Give up after 15 minutes. The check can then use quoted code as evidence.
+	# Other BN builds share the lock. Give up after 15 minutes, and mark the check for a retry in a later run.
 	exec 8>"$build_lock"
-	flock -w 900 8 || { echo "another build holds the build lock, try again later or quote code" >&2; return 1; }
+	if ! flock -w 900 8; then
+		printf 1 >"$state_dir/lock-busy"
+		echo "the build lock is busy, stop and return an empty list" >&2
+		return 1
+	fi
 	bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs "$HOME" \
 		--bind "$wt" "$wt" --ro-bind "$wt/.git" "$wt/.git" "${tools[@]}" \
 		--unshare-all --die-with-parent --chdir "$wt" --setenv CCACHE_READONLY 1 --setenv CCACHE_TEMPDIR /tmp \
