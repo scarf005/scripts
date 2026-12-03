@@ -2,7 +2,8 @@
 # Rebase my open Cataclysm-BN PRs that GitHub marks CONFLICTING onto their base, then force-push them.
 # Move PRs stacked on a rebased PR onto its new head.
 # Resolve conflicts with claude -p: try sonnet first, then opus. Push with a lease from this script.
-# For the other PRs, rerun failed CI jobs that show a GitHub runner error.
+# For the other PRs, wait until CI ends. Rerun failed CI jobs that show a GitHub runner error.
+# Fix the other CI failures with claude -p. Try each PR head once and never fix a fix commit this script pushed.
 set -euo pipefail
 
 readonly repo="$HOME/repo/cata/Cataclysm-BN"
@@ -107,20 +108,89 @@ rebase_pr() {
 	((ok))
 }
 
-# Rerun the failed jobs of each finished CI run of PR when every failed job of the run shows a runner error.
-rerun_runner_failures() {
-	local pr=$1 link run job text status attempt
-	local -A runner_only=()
-	while read -r link; do
-		[[ "$link" =~ /actions/runs/([0-9]+)/job/([0-9]+) ]] || continue
+fix_ci_with_claude() {
+	local model=$1 pr=$2 branch=$3 base=$4 logs=$5 subject_file=$6
+	log "#$pr: fixing CI failures with $model"
+	claude -p --model "$model" --no-session-persistence --permission-mode acceptEdits --add-dir "$work_dir" \
+		--allowedTools 'Read' 'Edit' 'Write' 'Glob' 'Grep' 'Bash(git diff *)' 'Bash(git log *)' 'Bash(git show *)' \
+		'Bash(git status*)' 'Bash(rg *)' 'Bash(fd *)' 'Bash(jq *)' \
+		<<-EOF || true
+			You are in a detached git worktree of Cataclysm-BN at the head of PR #$pr (branch $branch, base $base).
+			CI failed on this commit. The failed job logs are in $logs.
+			1. Read the logs and find each failure. Read the PR changes with \`git diff upstream/$base...HEAD\`.
+			2. If the PR changes cause a failure, fix the source with the smallest change. Follow AGENTS.md.
+			3. If a failure is flaky or does not come from the PR changes, do not change files for it. Say why.
+			4. If you changed files, write one conventional commit subject for the fix to $subject_file.
+			Do not commit, push, reset, rebase, or check out. Do not build the game or run the test suite.
+		EOF
+}
+
+# fix_ci PR BRANCH BASE HEAD_URL JOB...: give the failed job logs to claude and push its fix. Try each head once.
+fix_ci() {
+	local pr=$1 branch=$2 base=$3 head_url=$4 job model
+	shift 4
+	local wt="$work_dir/pr-$pr" logs="$work_dir/pr-$pr-ci.log" subject_file="$work_dir/pr-$pr-subject"
+	local state="$state_dir/ci-$pr" url="https://github.com/$base_repo/pull/$pr"
+	git fetch --quiet "$head_url" "refs/heads/$branch"
+	old_oid=$(git rev-parse FETCH_HEAD)
+	[[ -f "$state" ]] && rg -qxF "$old_oid" "$state" && return 0
+	for job; do
+		printf '=== job %s\n' "$job"
+		gh run view -R "$base_repo" --job "$job" --log-failed 2>/dev/null | tail -n 300 || true
+	done >"$logs"
+	if ! rg -qv '^=== job ' "$logs"; then
+		log "#$pr: could not read the failed job logs, retrying next run"
+		return 0
+	fi
+	printf '%s\n' "$old_oid" >>"$state"
+	git fetch --quiet upstream "$base"
+	[[ -e "$wt" ]] && git worktree remove --force "$wt"
+	git worktree add --quiet --detach "$wt" "$old_oid"
+	for model in "${models[@]}"; do
+		git -C "$wt" reset --quiet --hard
+		git -C "$wt" clean -fdq
+		: >"$subject_file"
+		(cd "$wt" && fix_ci_with_claude "$model" "$pr" "$branch" "$base" "$logs" "$subject_file")
+		[[ -s "$subject_file" ]] && ! git -C "$wt" diff --quiet && break
+	done
+	# Commit only tracked files. Keep scratch files from claude out of the PR.
+	if [[ -s "$subject_file" ]] && ! git -C "$wt" diff --quiet &&
+		git -C "$wt" add -u && git -C "$wt" commit --quiet -m "$(head -n 1 "$subject_file")" &&
+		git -C "$wt" push --quiet --force-with-lease="refs/heads/$branch:$old_oid" "$head_url" "HEAD:refs/heads/$branch"; then
+		new_oid=$(git -C "$wt" rev-parse HEAD)
+		printf '%s\n' "$new_oid" >>"$state"
+		log "#$pr: pushed CI fix $old_oid -> $new_oid"
+		sync_local_branch "$pr" "$branch" "$old_oid" "$new_oid"
+		notify_user "$url" "PR #$pr CI fix pushed" "$(head -n 1 "$subject_file")"
+		restack "$branch" "$old_oid" "$new_oid"
+	else
+		log "#$pr: no CI fix pushed for $old_oid"
+		notify_user "$url" "PR #$pr CI not fixed" "journalctl --user -u bn-pr-rebase"
+	fi
+	git worktree remove --force "$wt"
+}
+
+# After every check of PR ends, rerun runs whose failed jobs all show a runner error, and fix the other failures.
+handle_ci_failures() {
+	local pr=$1 branch=$2 base=$3 head_url=$4 checks bucket link run job jobs text status attempt code_jobs=()
+	local -A runner_only=() run_jobs=()
+	checks=$(gh pr checks "$pr" -R "$base_repo" --json bucket,link --jq '.[] | "\(.bucket)\t\(.link)"' || true)
+	rg -q '^pending\t' <<<"$checks" && return 0
+	while IFS=$'\t' read -r bucket link; do
+		[[ "$bucket" == fail && "$link" =~ /actions/runs/([0-9]+)/job/([0-9]+) ]] || continue
 		run=${BASH_REMATCH[1]} job=${BASH_REMATCH[2]}
+		run_jobs[$run]+=" $job"
 		[[ "${runner_only[$run]-1}" == 1 ]] || continue
 		text=$(gh api "repos/$base_repo/check-runs/$job/annotations" --jq '.[].message' 2>/dev/null || true)
 		text+=$'\n'$(gh api "repos/$base_repo/actions/jobs/$job/logs" 2>/dev/null | tail -n 20 || true)
 		rg -q "$runner_errors" <<<"$text" && runner_only[$run]=1 || runner_only[$run]=0
-	done < <(gh pr checks "$pr" -R "$base_repo" --json bucket,link --jq '.[] | select(.bucket == "fail") | .link' || true)
+	done <<<"$checks"
 	for run in "${!runner_only[@]}"; do
-		((runner_only[$run])) || continue
+		if ((!runner_only[$run])); then
+			read -ra jobs <<<"${run_jobs[$run]}"
+			code_jobs+=("${jobs[@]}")
+			continue
+		fi
 		read -r status attempt < <(gh run view "$run" -R "$base_repo" --json status,attempt --jq '"\(.status) \(.attempt)"') || continue
 		if [[ "$status" != completed ]]; then
 			log "#$pr: run $run has a runner failure, rerunning after it ends"
@@ -130,6 +200,7 @@ rerun_runner_failures() {
 			log "#$pr: reran failed jobs of run $run after a runner failure"
 		fi
 	done
+	((${#code_jobs[@]} == 0)) || fix_ci "$pr" "$branch" "$base" "$head_url" "${code_jobs[@]}"
 }
 
 # Move every open PR based on BRANCH from its old parent head onto the new one, then its own children.
@@ -153,7 +224,7 @@ prs=$(gh pr list -R "$base_repo" --author @me --state open --limit 100 \
 failed=0
 while IFS=$'\t' read -r -u 3 pr branch base head_url mergeable; do
 	if [[ "$mergeable" != CONFLICTING ]]; then
-		rerun_runner_failures "$pr"
+		handle_ci_failures "$pr" "$branch" "$base" "$head_url"
 		continue
 	fi
 	git fetch --quiet upstream "$base"
