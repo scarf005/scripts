@@ -64,7 +64,7 @@ resolve_with_claude() {
 rebase_pr() {
 	local pr=$1 branch=$2 head_url=$3 onto=$4 upstream=${5:-$4}
 	local wt="$work_dir/pr-$pr" url="https://github.com/$base_repo/pull/$pr" key ok=0
-	git fetch --quiet "$head_url" "refs/heads/$branch"
+	git fetch --quiet "$head_url" "refs/heads/$branch" || return 1
 	old_oid=$(git rev-parse FETCH_HEAD)
 	key="$old_oid $onto"
 	if [[ -f "$state_dir/$pr" && "$(<"$state_dir/$pr")" == "$key" ]]; then
@@ -73,9 +73,10 @@ rebase_pr() {
 	fi
 
 	[[ -e "$wt" ]] && git worktree remove --force "$wt"
-	git worktree add --quiet --detach "$wt" "$old_oid"
+	git worktree prune
+	git worktree add --quiet --detach "$wt" "$old_oid" || return 1
 	(
-		cd "$wt"
+		cd "$wt" || exit 1
 		if git rebase --quiet --onto "$onto" "$upstream"; then
 			log "#$pr: rebased without conflicts"
 			exit 0
