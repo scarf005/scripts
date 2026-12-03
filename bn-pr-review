@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Review open, non-draft Cataclysm-BN PRs that other people updated in the last BN_REVIEW_DAYS days with agy.
-# Review each PR head once. Approve a PR when the review has no comments. Otherwise send the comments to ntfy
-# with a button. Run `bn-pr-review listen` to post a review as a GitHub review when you press its button.
+# Review open, non-draft Cataclysm-BN PRs that other people or I (only `test:` PRs) updated in the last BN_REVIEW_DAYS
+# days with agy. Review each PR head once. Approve a PR of another author when the review has no comments. Otherwise
+# send the comments to ntfy with a button. Run `bn-pr-review listen` to post a review as a GitHub review when you
+# press its button. Squash-merge a `test:` PR that changes only test files when its head got a review with no comments
+# and all its CI checks passed.
 set -euo pipefail
 
 readonly base_repo="cataclysmbn/Cataclysm-BN"
@@ -14,6 +16,7 @@ readonly ntfy="${BN_REVIEW_NTFY:-http://127.0.0.1:8080}" topic="${BN_REVIEW_TOPI
 readonly post_topic="${BN_REVIEW_POST_TOPIC:-bn-review-post}"
 # Let the reviewer read the worktree and run read-only commands in the agy sandbox, but never post or edit.
 readonly agy_settings='{"permissions":{"deny":["write_file(*)","command(gh)","command(git push)","command(curl)","command(xh)"]}}'
+readonly test_title='^test(\([^)]*\))?!?:' test_paths='^(tests|data/mods/TEST_DATA)/'
 readonly schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}'
 
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
@@ -33,10 +36,11 @@ post_review() {
 		gh api -X POST "repos/$base_repo/pulls/$pr/reviews" --input - >/dev/null
 }
 
-# review_pr "PR<TAB>SHA<TAB>BASE<TAB>TITLE": review the PR head with agy, then approve it or send its comments to ntfy.
+# review_pr "PR<TAB>SHA<TAB>BASE<TAB>AUTHOR<TAB>TITLE": review the PR head with agy, then approve it or send its
+# comments to ntfy. Add "PR<TAB>SHA" to the clean list when the review has no comments.
 review_pr() {
-	local pr sha base title merge_base out id file post_url
-	IFS=$'\t' read -r pr sha base title <<<"$1"
+	local pr sha base author title merge_base out id file post_url
+	IFS=$'\t' read -r pr sha base author title <<<"$1"
 	post_url="${BN_REVIEW_NTFY_PUBLIC:-http://$(tailscale ip -4 | head -1):8080}/$post_topic"
 	[[ "$post_url" != http://:* ]] || return 2
 	git fetch --quiet upstream "$base" "pull/$pr/head" || return 1
@@ -66,7 +70,11 @@ review_pr() {
 	jq --argjson pr "$pr" --arg sha "$sha" '.structured_output
 		| {pr: $pr, sha: $sha, event: (if .comments == [] then "APPROVE" else "COMMENT" end), comments}' <<<"$out" >"$file"
 	if [[ "$(jq -r .event "$file")" == APPROVE ]]; then
-		post_review "$file" && mv "$file" "$state_dir/posted/" && log "approved #$pr"
+		# Skip the approval of my own PR. That approval fails on GitHub.
+		[[ "$author" == "$me" ]] || post_review "$file" || return 1
+		mv "$file" "$state_dir/posted/"
+		printf '%s\t%s\n' "$pr" "$sha" >>"$state_dir/clean"
+		log "no comments on #$pr"
 		return
 	fi
 	publish --arg title "#$pr $title" --arg id "$id" --slurpfile review "$file" \
@@ -94,16 +102,55 @@ listen() {
 		done
 }
 
+# Squash-merge an open `test:` PR to main when all of these are true:
+# 1. All changed files are in tests/ or data/mods/TEST_DATA/.
+# 2. Nobody requested changes.
+# 3. All CI runs and checks of its head ended green.
+# 4. The clean list has its head.
+# Use --admin, because my own PRs have no approval.
+merge_test_prs() {
+	local pr sha title files runs
+	gh pr list -R "$base_repo" --state open --limit 100 --search "draft:false base:main in:title test" \
+		--json number,headRefOid,title,reviewDecision,statusCheckRollup |
+		jq -r --arg title "$test_title" '.[] | select((.title | test($title)) and .reviewDecision != "CHANGES_REQUESTED"
+			and (.statusCheckRollup | length > 0 and all((.conclusion // .state) | IN("SUCCESS", "SKIPPED", "NEUTRAL"))))
+			| [.number, .headRefOid, .title] | @tsv' |
+		while IFS=$'\t' read -r pr sha title; do
+			rg -qxF "$pr"$'\t'"$sha" "$state_dir/clean" || continue
+			# Read the files from the files API. The gh pr list output has at most 100 files and only the new path of a
+			# renamed file.
+			files=$(gh api --paginate "repos/$base_repo/pulls/$pr/files" --jq '.[] | .filename, (.previous_filename // empty)') ||
+				continue
+			rg -qv -- "$test_paths" <<<"$files" && continue
+			# Also check the workflow runs. The check rollup has no entry for a job that waits on other jobs or for a run
+			# that waits for approval. Ignore pull_request_target runs: they always end in startup_failure here.
+			runs=$(gh run list -R "$base_repo" --commit "$sha" --limit 100 --json event,status,conclusion) || continue
+			jq -e 'map(select(.event == "pull_request")) | length > 0
+				and all(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral")))' <<<"$runs" >/dev/null ||
+				continue
+			if gh pr merge "$pr" -R "$base_repo" --squash --admin --match-head-commit "$sha"; then
+				log "merged #$pr at $sha"
+				publish --arg m "merged #$pr $title" '{topic: $topic, message: $m}' || true
+			else
+				log "failed to merge #$pr at $sha"
+			fi
+		done
+}
+
 mkdir -p "$state_dir/pending" "$state_dir/posted" "$(dirname "$wt")"
-touch "$state_dir/reviewed" "$state_dir/failed"
+touch "$state_dir/reviewed" "$state_dir/failed" "$state_dir/clean"
 [[ "${1:-}" == listen ]] && { listen; exit; }
 exec 9>"$state_dir/lock"
 flock -n 9 || { log "skipping, another run is active"; exit 0; }
 cd "$repo"
 
+me=$(gh api user -q .login)
+readonly me
 prs=$(gh pr list -R "$base_repo" --state open --limit 100 \
-	--search "draft:false -author:@me updated:>=$(date -d "-$days days" +%F) sort:updated-desc" \
-	--json number,headRefOid,baseRefName,title --jq '.[] | [.number, .headRefOid, .baseRefName, .title] | @tsv')
+	--search "draft:false updated:>=$(date -d "-$days days" +%F) sort:updated-desc" \
+	--json number,headRefOid,baseRefName,author,title |
+	jq -r --arg me "$me" --arg title "$test_title" '.[] | select(.author.login != $me or (.title | test($title)))
+		| [.number, .headRefOid, .baseRefName, .author.login, .title] | @tsv')
 count=0
 while IFS= read -r -u 3 row; do
 	[[ -n "$row" ]] || continue
@@ -120,4 +167,5 @@ while IFS= read -r -u 3 row; do
 	((status == 2)) || printf '%s\n' "$key" >>"$state_dir/failed"
 	break
 done 3<<<"$prs"
+merge_test_prs
 log "done"
