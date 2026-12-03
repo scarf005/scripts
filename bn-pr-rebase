@@ -3,7 +3,8 @@
 # Move PRs stacked on a rebased PR onto its new head.
 # Resolve conflicts with claude -p: try sonnet first, then opus. Push with a lease from this script.
 # For the other PRs, wait until CI ends. Rerun failed CI jobs that show a GitHub runner error.
-# Fix the other CI failures with claude -p. Try each PR head once and never fix a fix commit this script pushed.
+# Fix the other CI failures with claude -p. Try each PR head once and never fix a CI fix commit this script pushed.
+# Before that, let claude apply simple requests from new review threads of maintainers and collaborators.
 set -euo pipefail
 
 readonly repo="$HOME/repo/cata/Cataclysm-BN"
@@ -109,30 +110,63 @@ rebase_pr() {
 	((ok))
 }
 
-fix_ci_with_claude() {
-	local model=$1 pr=$2 branch=$3 base=$4 logs=$5 subject_file=$6
-	log "#$pr: fixing CI failures with $model"
+# fix_with_claude MODEL PR BRANCH BASE SUBJECT_FILE TASK: in the worktree at the cwd, let claude edit files for TASK.
+fix_with_claude() {
+	local model=$1 pr=$2 branch=$3 base=$4 subject_file=$5 task=$6
 	claude -p --model "$model" --no-session-persistence --permission-mode acceptEdits --add-dir "$work_dir" \
 		--allowedTools 'Read' 'Edit' 'Write' 'Glob' 'Grep' 'Bash(git diff *)' 'Bash(git log *)' 'Bash(git show *)' \
 		'Bash(git status*)' 'Bash(rg *)' 'Bash(fd *)' 'Bash(jq *)' \
 		<<-EOF || true
 			You are in a detached git worktree of Cataclysm-BN at the head of PR #$pr (branch $branch, base $base).
-			CI failed on this commit. The failed job logs are in $logs.
-			1. Read the logs and find each failure. Read the PR changes with \`git diff upstream/$base...HEAD\`.
-			2. If the PR changes cause a failure, fix the source with the smallest change. Follow AGENTS.md.
-			3. If a failure is flaky or does not come from the PR changes, do not change files for it. Say why.
-			4. If you changed files, write one conventional commit subject for the fix to $subject_file.
+			Read the PR changes with \`git diff upstream/$base...HEAD\`. Follow AGENTS.md.
+			$task
+			If you changed files, write one conventional commit subject for the change to $subject_file.
 			Do not commit, push, reset, rebase, or check out. Do not build the game or run the test suite.
 		EOF
 }
 
+# push_fix PR BRANCH BASE HEAD_URL WHAT TASK [STATE]: let claude change the PR head old_oid for TASK, then commit
+# and push the change. Append the pushed head to STATE. Return 0 after a push.
+push_fix() {
+	local pr=$1 branch=$2 base=$3 head_url=$4 what=$5 task=$6 state=${7:-/dev/null} model pushed=0
+	local wt="$work_dir/pr-$pr" subject_file="$work_dir/pr-$pr-subject" url="https://github.com/$base_repo/pull/$pr"
+	git fetch --quiet upstream "$base" || return 1
+	[[ -e "$wt" ]] && git worktree remove --force "$wt"
+	git worktree prune
+	git worktree add --quiet --detach "$wt" "$old_oid" || return 1
+	for model in "${models[@]}"; do
+		git -C "$wt" reset --quiet --hard
+		git -C "$wt" clean -fdq
+		: >"$subject_file"
+		log "#$pr: making a $what with $model"
+		(cd "$wt" && fix_with_claude "$model" "$pr" "$branch" "$base" "$subject_file" "$task")
+		[[ -s "$subject_file" ]] && ! git -C "$wt" diff --quiet && break
+	done
+	# Commit only tracked files. Keep scratch files from claude out of the PR.
+	if [[ -s "$subject_file" ]] && ! git -C "$wt" diff --quiet &&
+		git -C "$wt" add -u && git -C "$wt" commit --quiet -m "$(head -n 1 "$subject_file")" &&
+		git -C "$wt" push --quiet --force-with-lease="refs/heads/$branch:$old_oid" "$head_url" "HEAD:refs/heads/$branch"; then
+		new_oid=$(git -C "$wt" rev-parse HEAD)
+		printf '%s\n' "$new_oid" >>"$state"
+		log "#$pr: pushed $what $old_oid -> $new_oid"
+		sync_local_branch "$pr" "$branch" "$old_oid" "$new_oid"
+		notify_user "$url" "PR #$pr: $what pushed" "$(head -n 1 "$subject_file")"
+		pushed=1
+		restack "$branch" "$old_oid" "$new_oid"
+	else
+		log "#$pr: no $what pushed for $old_oid"
+		notify_user "$url" "PR #$pr: no $what pushed" "journalctl --user -u bn-pr-rebase"
+	fi
+	git worktree remove --force "$wt"
+	((pushed))
+}
+
 # fix_ci PR BRANCH BASE HEAD_URL JOB...: give the failed job logs to claude and push its fix. Try each head once.
 fix_ci() {
-	local pr=$1 branch=$2 base=$3 head_url=$4 job model
+	local pr=$1 branch=$2 base=$3 head_url=$4 job
 	shift 4
-	local wt="$work_dir/pr-$pr" logs="$work_dir/pr-$pr-ci.log" subject_file="$work_dir/pr-$pr-subject"
-	local state="$state_dir/ci-$pr" url="https://github.com/$base_repo/pull/$pr"
-	git fetch --quiet "$head_url" "refs/heads/$branch"
+	local logs="$work_dir/pr-$pr-ci.log" state="$state_dir/ci-$pr"
+	git fetch --quiet "$head_url" "refs/heads/$branch" || return 0
 	old_oid=$(git rev-parse FETCH_HEAD)
 	[[ -f "$state" ]] && rg -qxF "$old_oid" "$state" && return 0
 	for job; do
@@ -144,31 +178,38 @@ fix_ci() {
 		return 0
 	fi
 	printf '%s\n' "$old_oid" >>"$state"
-	git fetch --quiet upstream "$base"
-	[[ -e "$wt" ]] && git worktree remove --force "$wt"
-	git worktree add --quiet --detach "$wt" "$old_oid"
-	for model in "${models[@]}"; do
-		git -C "$wt" reset --quiet --hard
-		git -C "$wt" clean -fdq
-		: >"$subject_file"
-		(cd "$wt" && fix_ci_with_claude "$model" "$pr" "$branch" "$base" "$logs" "$subject_file")
-		[[ -s "$subject_file" ]] && ! git -C "$wt" diff --quiet && break
-	done
-	# Commit only tracked files. Keep scratch files from claude out of the PR.
-	if [[ -s "$subject_file" ]] && ! git -C "$wt" diff --quiet &&
-		git -C "$wt" add -u && git -C "$wt" commit --quiet -m "$(head -n 1 "$subject_file")" &&
-		git -C "$wt" push --quiet --force-with-lease="refs/heads/$branch:$old_oid" "$head_url" "HEAD:refs/heads/$branch"; then
-		new_oid=$(git -C "$wt" rev-parse HEAD)
-		printf '%s\n' "$new_oid" >>"$state"
-		log "#$pr: pushed CI fix $old_oid -> $new_oid"
-		sync_local_branch "$pr" "$branch" "$old_oid" "$new_oid"
-		notify_user "$url" "PR #$pr CI fix pushed" "$(head -n 1 "$subject_file")"
-		restack "$branch" "$old_oid" "$new_oid"
-	else
-		log "#$pr: no CI fix pushed for $old_oid"
-		notify_user "$url" "PR #$pr CI not fixed" "journalctl --user -u bn-pr-rebase"
-	fi
-	git worktree remove --force "$wt"
+	push_fix "$pr" "$branch" "$base" "$head_url" "CI fix" "CI failed on this commit. The failed job logs are in $logs.
+1. Read the logs and find each failure.
+2. If the PR changes cause a failure, fix the source with the smallest change.
+3. If a failure is flaky or does not come from the PR changes, do not change files for it. Say why." "$state" || true
+}
+
+# fix_reviews PR BRANCH BASE HEAD_URL: let claude apply the simple requests of new unresolved review threads
+# where every comment is from a maintainer or collaborator and the last one is not mine. Try each thread once.
+# Return 0 after a push.
+fix_reviews() {
+	local pr=$1 branch=$2 base=$3 head_url=$4 threads
+	local state="$state_dir/review-$pr" file="$work_dir/pr-$pr-review.json"
+	touch "$state"
+	threads=$(gh api graphql -F owner="${base_repo%/*}" -F name="${base_repo#*/}" -F pr="$pr" -f query='
+		query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
+			reviewThreads(first: 100) { nodes { id isResolved isOutdated path line
+				comments(first: 50) { nodes { author { login } authorAssociation body } } } } } } }' |
+		jq -c --arg me "$me" --rawfile seen "$state" '[.data.repository.pullRequest.reviewThreads.nodes[]
+			| select((.isResolved | not) and (.isOutdated | not) and .comments.nodes[-1].author.login != $me
+				and all(.comments.nodes[]; .authorAssociation | IN("OWNER", "MEMBER", "COLLABORATOR"))
+				and (.id | IN($seen | split("\n")[]) | not))
+			| {id, path, line, comments: [.comments.nodes[] | {author: .author.login, body}]}]') || return 1
+	[[ "$threads" != "[]" ]] || return 1
+	git fetch --quiet "$head_url" "refs/heads/$branch" || return 1
+	old_oid=$(git rev-parse FETCH_HEAD)
+	printf '%s\n' "$threads" >"$file"
+	jq -r '.[].id' <<<"$threads" >>"$state"
+	push_fix "$pr" "$branch" "$base" "$head_url" "review fix" "Reviewers left the unresolved review threads in $file.
+1. Read each thread and the code at its path and line.
+2. Apply a thread only when its request is small and clear, such as a rename, a typo, a style rule, or a simple
+   code change. Make the smallest change that does what the reviewer asked.
+3. Skip a thread that asks a question, needs a design decision, or that you disagree with. Say why."
 }
 
 # After every check of PR ends, rerun runs whose failed jobs all show a runner error, and fix the other failures.
@@ -217,6 +258,7 @@ mkdir -p "$state_dir" "$work_dir"
 exec 9>"$state_dir/lock"
 flock -n 9 || { log "skipping, another run is active"; exit 0; }
 cd "$repo"
+me=$(gh api user --jq .login)
 
 prs=$(gh pr list -R "$base_repo" --author @me --state open --limit 100 \
 	--json number,headRefName,baseRefName,headRepository,headRepositoryOwner,mergeable \
@@ -225,7 +267,7 @@ prs=$(gh pr list -R "$base_repo" --author @me --state open --limit 100 \
 failed=0
 while IFS=$'\t' read -r -u 3 pr branch base head_url mergeable; do
 	if [[ "$mergeable" != CONFLICTING ]]; then
-		handle_ci_failures "$pr" "$branch" "$base" "$head_url"
+		fix_reviews "$pr" "$branch" "$base" "$head_url" || handle_ci_failures "$pr" "$branch" "$base" "$head_url"
 		continue
 	fi
 	git fetch --quiet upstream "$base"
