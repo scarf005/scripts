@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Review open, non-draft Cataclysm-BN PRs that other people or I (only `test:` PRs) updated in the last BN_REVIEW_DAYS
-# days with agy. Review each PR head once. Approve a PR of another author when the review has no comments. If that PR
-# changes game balance, send a notice to ntfy and do not approve it. When the review has comments, send them to ntfy
-# with a button. Before that, let opus keep only the comments that it proves true and required with a test or quoted
-# code. Run `bn-pr-review listen` to post a review as a GitHub review when you press its button. Squash-merge a `test:`
-# PR that changes only test files when its head got a review with no comments and all its CI checks passed.
+# days with agy. Review each PR head once. Approve a PR of another author when the review has no comments and the PR
+# does not change game balance. When the review has comments, send them to ntfy with a button. Before that, let opus
+# keep only the comments that it proves true and required with a test or quoted code. Run `bn-pr-review listen` to post
+# a review as a GitHub review when you press its button. Squash-merge a `test:` PR that changes only test files when
+# its head got a review with no comments and all its CI checks passed.
 set -euo pipefail
 
 readonly base_repo="cataclysmbn/Cataclysm-BN"
@@ -134,13 +134,8 @@ review_pr() {
 	jq -n --argjson pr "$pr" --arg sha "$sha" --argjson comments "$comments" \
 		'{pr: $pr, sha: $sha, event: (if $comments == [] then "APPROVE" else "COMMENT" end), comments: $comments}' >"$file"
 	if [[ "$(jq -r .event "$file")" == APPROVE ]]; then
-		# Skip the approval of my own PR. That approval fails on GitHub. Leave the approval of a balance change to me.
-		if [[ "$author" == "$me" ]]; then
-			:
-		elif [[ "$balance" == true ]]; then
-			publish --arg title "#$pr $title" --arg url "$pr_url" '{topic: $topic, title: $title, click: $url,
-				message: "Balance change with no review comments. Approve it yourself.", actions: [{action: "view", label: "PR", url: $url}]}' || return 1
-		else
+		# Do not approve my own PR, because that approval fails on GitHub. Leave the approval of a balance change to me.
+		if [[ "$author" != "$me" && "$balance" != true ]]; then
 			post_review "$file" || return 1
 		fi
 		mv "$file" "$state_dir/posted/"
