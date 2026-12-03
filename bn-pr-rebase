@@ -189,7 +189,6 @@ push_fix() {
 	else
 		git -C "$wt" rebase --abort 2>/dev/null || true
 		log "#$pr: no $what pushed for $old_oid"
-		notify_user "$url" "PR #$pr: no $what pushed" "journalctl --user -u bn-pr-rebase"
 	fi
 	git worktree remove --force "$wt"
 	((pushed))
@@ -253,7 +252,6 @@ fix_flaky() {
 		notify_user "https://github.com/$base_repo/pulls/$me" "Flaky test fix: $name" "$(head -n 1 "$msg")"
 	else
 		log "no fix pushed for flaky test $name, see $report and $patch"
-		notify_user "https://github.com/$base_repo" "Flaky test not fixed: $name" "$report"
 	fi
 	git worktree remove --force "$wt" || true
 }
