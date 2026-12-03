@@ -194,7 +194,6 @@ listen() {
 			[[ "$id" =~ ^[0-9a-f]{32}$ && -f "$state_dir/pending/$id.json" ]] || continue
 			if post_review "$state_dir/pending/$id.json"; then
 				mv "$state_dir/pending/$id.json" "$state_dir/posted/"
-				publish --arg m "posted review $id" '{topic: $topic, message: $m}'
 			else
 				publish --arg m "failed to post review $id" '{topic: $topic, message: $m, priority: 4}'
 			fi
