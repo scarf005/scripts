@@ -4,6 +4,7 @@
 # Resolve conflicts with claude -p: try sonnet first, then opus. Push with a lease from this script.
 # For the other PRs, wait until CI ends. Rerun failed CI jobs that show a GitHub runner error.
 # Fix the other CI failures with claude -p. Try each PR head once and never fix a CI fix commit this script pushed.
+# Fix each flaky test those failures show on its own branch from upstream main and open a draft PR for it.
 # Before that, let claude apply simple requests from new review threads of maintainers and collaborators.
 set -euo pipefail
 
@@ -14,6 +15,9 @@ readonly work_dir="${XDG_CACHE_HOME:-$HOME/.cache}/bn-pr-rebase"
 readonly models=(sonnet opus)
 readonly runner_errors='hosted runner lost communication|was not acquired by Runner|runner has received a shutdown signal'
 readonly max_run_attempts=3
+readonly flaky_worktrees="$HOME/repo/cata/Cataclysm-BN-worktrees"
+readonly unit_budget=6600 flaky_min=1200 flaky_max=4800
+readonly build_lock="${XDG_RUNTIME_DIR:-/run/user/$UID}/bn-build.lock"
 
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
@@ -161,11 +165,75 @@ push_fix() {
 	((pushed))
 }
 
+# fix_flaky: take the first name in the flaky queue, a Catch2 test case that failed in CI without relation to its PR,
+# and let opus fix it on a new branch from upstream main. Push the branch to my fork and open a draft PR with
+# pr-writer. Handle one name per run, within the time the 2 h unit has left, and try each name once.
+fix_flaky() {
+	local queue="$state_dir/flaky-queue" done_list="$state_dir/flaky" left=$((unit_budget - SECONDS))
+	local name logs slug wt branch report msg patch head test_cmd='./out/build/linux-full/tests/cata_test-tiles -w NoTests'
+	touch "$queue" "$done_list"
+	IFS=$'\t' read -r name logs <"$queue" || return 0
+	sed -i 1d "$queue"
+	[[ -n "$name" ]] && ! rg -qxF -- "$name" "$done_list" || return 0
+	slug=$(tr -cs 'a-z0-9' '-' <<<"${name,,}" | sed 's/^-*//; s/-*$//')
+	branch="fix/flaky-${slug:-test}" wt="$flaky_worktrees/flaky-${slug:-test}"
+	report="$work_dir/flaky-${slug:-test}.md" msg="$work_dir/flaky-${slug:-test}.msg" patch="$work_dir/flaky-${slug:-test}.patch"
+	if ((left < flaky_min)) || ! git fetch --quiet upstream main; then
+		printf '%s\t%s\n' "$name" "$logs" >>"$queue"
+		return 0
+	fi
+	printf '%s\n' "$name" >>"$done_list"
+	git worktree remove --force "$wt" 2>/dev/null || true
+	git worktree prune
+	git worktree add --quiet --detach "$wt" upstream/main || return 0
+	: >"$msg"
+	log "fixing flaky test $name with opus"
+	(cd "$wt" && timeout -k 60 "$((left < flaky_max ? left - 300 : flaky_max))" claude -p --model opus \
+		--no-session-persistence --permission-mode acceptEdits --add-dir "$work_dir" --allowedTools 'Read' 'Edit' 'Write' \
+		'Glob' 'Grep' 'Bash(git diff *)' 'Bash(git log *)' 'Bash(git show *)' 'Bash(git status*)' 'Bash(rg *)' \
+		'Bash(fd *)' 'Bash(jq *)' "Bash(flock $build_lock cmake *)" "Bash(build-scripts/fmt.sh *)" \
+		"Bash(flock $build_lock env -u WAYLAND_DISPLAY -u DISPLAY $test_cmd *)" >"$report" <<-EOF) || true
+			You are in a detached git worktree of Cataclysm-BN at upstream main. Follow AGENTS.md.
+			The test case "$name" failed in CI on a PR whose changes do not touch it. The failed job logs are in $logs.
+			1. Configure once with this command:
+			   \`flock $build_lock cmake --preset linux-full -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -U CMAKE_RUNTIME_OUTPUT_DIRECTORY -DTILES=ON -DCURSES=OFF\`
+			   Build only with \`flock $build_lock cmake --build out/build/linux-full --target cata_test-tiles\`.
+			   Run tests only with \`flock $build_lock env -u WAYLAND_DISPLAY -u DISPLAY $test_cmd ...\`.
+			   Format changed files with \`build-scripts/fmt.sh <files>\`.
+			2. Reproduce the failure: run the test with many \`--rng-seed\` values and in the test order of the failed CI job.
+			3. Find the root cause and fix it with the smallest change. Do not loosen the assertion or add a retry.
+			4. Show the failure before the fix and the pass after it, with the failing seed or order and 20 other seeds.
+			5. Write a conventional commit message to $msg: subject, blank line, bullets with the cause and the
+			   failing seed or order.
+			If you cannot reproduce it or find the cause, change nothing and say why.
+			Do not commit, push, reset, rebase, or check out. Print the red and green test results at the end.
+		EOF
+	git -C "$wt" add -A -- src tests data
+	git -C "$wt" diff --cached >"$patch"
+	if [[ -s "$msg" && -s "$patch" ]] && git -C "$wt" commit --quiet -F "$msg" &&
+		git -C "$wt" push --quiet origin "HEAD:refs/heads/$branch"; then
+		head=$(git -C "$wt" rev-parse HEAD)
+		log "pushed flaky test fix $branch at $head"
+		timeout -k 30 900 claude -p --agent pr-writer --no-session-persistence --permission-mode acceptEdits --add-dir "$work_dir" \
+			--allowedTools 'Read' 'Write' 'Skill' 'Bash(git log *)' 'Bash(git show *)' 'Bash(git diff *)' 'Bash(gh *)' \
+			'Bash(deno *)' <<-EOF || true
+				Open a draft PR. Repo $base_repo, head $me:$branch at $head, base main. Fixes flaky test case "$name".
+				captures unavailable: test-only failure. Local red/green result: $(tail -n 20 "$report")
+			EOF
+		notify_user "https://github.com/$base_repo/pulls/$me" "Flaky test fix: $name" "$(head -n 1 "$msg")"
+	else
+		log "no fix pushed for flaky test $name, see $report and $patch"
+		notify_user "https://github.com/$base_repo" "Flaky test not fixed: $name" "$report"
+	fi
+	git worktree remove --force "$wt" || true
+}
+
 # fix_ci PR BRANCH BASE HEAD_URL JOB...: give the failed job logs to claude and push its fix. Try each head once.
+# Queue each flaky test it names for fix_flaky.
 fix_ci() {
 	local pr=$1 branch=$2 base=$3 head_url=$4 job
 	shift 4
-	local logs="$work_dir/pr-$pr-ci.log" state="$state_dir/ci-$pr"
+	local logs="$work_dir/pr-$pr-ci.log" state="$state_dir/ci-$pr" flaky="$work_dir/pr-$pr-flaky"
 	git fetch --quiet "$head_url" "refs/heads/$branch" || return 0
 	old_oid=$(git rev-parse FETCH_HEAD)
 	[[ -f "$state" ]] && rg -qxF "$old_oid" "$state" && return 0
@@ -178,10 +246,14 @@ fix_ci() {
 		return 0
 	fi
 	printf '%s\n' "$old_oid" >>"$state"
+	: >"$flaky"
 	push_fix "$pr" "$branch" "$base" "$head_url" "CI fix" "CI failed on this commit. The failed job logs are in $logs.
 1. Read the logs and find each failure.
 2. If the PR changes cause a failure, fix the source with the smallest change.
-3. If a failure is flaky or does not come from the PR changes, do not change files for it. Say why." "$state" || true
+3. If a failure is flaky or does not come from the PR changes, do not change files for it. Say why, and write the
+   name of each such failed Catch2 test case to $flaky, one per line." "$state" || true
+	[[ -s "$flaky" ]] && cp "$logs" "$logs.$old_oid" &&
+		sort -u "$flaky" | rg -v '^$' | sed "s|\$|\t$logs.$old_oid|" >>"$state_dir/flaky-queue" || true
 }
 
 # fix_reviews PR BRANCH BASE HEAD_URL: let claude apply the simple requests of new unresolved review threads
@@ -275,5 +347,6 @@ while IFS=$'\t' read -r -u 3 pr branch base head_url mergeable; do
 		restack "$branch" "$old_oid" "$new_oid"
 	fi
 done 3<<<"$prs"
+fix_flaky
 log "done"
 exit "$failed"
