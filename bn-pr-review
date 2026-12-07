@@ -7,6 +7,7 @@
 # its CI on them, and link both in the comment. Do not approve a PR when the review had comments and none of them got a
 # red-green test. Run `bn-pr-review listen` to post a review as a GitHub review when you press its button. Squash-merge
 # a `test:` PR that changes only test files when its head got a review with no comments and all its CI checks passed.
+# Delete the fork branches of a PR once it is closed or merged.
 set -euo pipefail
 
 readonly base_repo="cataclysmbn/Cataclysm-BN" fork="scarf005/Cataclysm-BN"
@@ -314,6 +315,20 @@ push_proof() {
 	printf '.'
 }
 
+# cleanup: delete the red and green branches on the fork of each PR that is closed or merged. Ask GitHub once for each
+# PR that has branches, and fetch nothing.
+cleanup() {
+	local refs pr state ref
+	refs=$(gh api --paginate "repos/$fork/git/matching-refs/heads/bn-review-" -q '.[].ref') || return 1
+	for pr in $(rg -o --replace '$1' '^refs/heads/bn-review-([0-9]+)-' <<<"$refs" | sort -u); do
+		state=$(gh pr view "$pr" -R "$base_repo" --json state -q .state) || continue
+		[[ "$state" != OPEN ]] || continue
+		rg "^refs/heads/bn-review-$pr-" <<<"$refs" | while IFS= read -r ref; do
+			gh api -X DELETE "repos/$fork/git/$ref" && log "deleted $fork $ref of $state #$pr"
+		done
+	done
+}
+
 # Post each pending review whose ID arrives on the post topic. After a restart, ntfy sends old IDs again.
 # Skip an ID that has no pending file.
 listen() {
@@ -368,6 +383,7 @@ mkdir -p "$state_dir/pending" "$state_dir/posted" "$(dirname "$wt")"
 touch "$state_dir/reviewed" "$state_dir/failed" "$state_dir/clean"
 [[ "${1:-}" == listen ]] && { listen; exit; }
 [[ "${1:-}" == test ]] && { shift; box_test "$@"; exit; }
+[[ "${1:-}" == cleanup ]] && { cleanup; exit; }
 if [[ "${1:-}" == check ]]; then
 	(($# == 4)) || { echo "usage: bn-pr-review check tests/NAME.cpp tests/NAME.patch '[tag]'" >&2; exit 2; }
 	red_green "$(jq -n --arg t "$2" --arg f "$3" --arg g "$4" '{test_file: $t, fix_file: $f, tag: $g}')"
@@ -401,4 +417,5 @@ while IFS= read -r -u 3 row; do
 	break
 done 3<<<"$prs"
 merge_test_prs
+cleanup || log "failed to list the review branches on $fork"
 log "done"
