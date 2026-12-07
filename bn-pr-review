@@ -2,12 +2,14 @@
 # Review open, non-draft Cataclysm-BN PRs that other people or I (only `test:` PRs) updated in the last BN_REVIEW_DAYS
 # days with Claude Opus. Review each PR head once. Approve a PR of another author when the review has no comments and the PR
 # does not change game balance. When the review has comments, send them to ntfy with a button. Before that, let opus
-# keep only the comments that it proves true and required with a test or quoted code. Run `bn-pr-review listen` to post
-# a review as a GitHub review when you press its button. Squash-merge a `test:` PR that changes only test files when
-# its head got a review with no comments and all its CI checks passed.
+# keep only the required comments that it proves with a red-green test: a Catch2 test that fails on the PR head and passes
+# with a fix. Run that test again for each comment without the model, push the red and green commits to the fork, run
+# its CI on them, and link both in the comment. Do not approve a PR when the review had comments and none of them got a
+# red-green test. Run `bn-pr-review listen` to post a review as a GitHub review when you press its button. Squash-merge
+# a `test:` PR that changes only test files when its head got a review with no comments and all its CI checks passed.
 set -euo pipefail
 
-readonly base_repo="cataclysmbn/Cataclysm-BN"
+readonly base_repo="cataclysmbn/Cataclysm-BN" fork="scarf005/Cataclysm-BN"
 readonly repo="$HOME/repo/cata/Cataclysm-BN"
 readonly state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bn-pr-review"
 # Keep the worktree under the ccache base_dir (~/repo), so that its builds get hits from the other BN builds.
@@ -19,7 +21,7 @@ readonly post_topic="${BN_REVIEW_POST_TOPIC:-bn-review-post}"
 readonly build_lock="${XDG_RUNTIME_DIR:-/run/user/$UID}/bn-build.lock" verify_timeout="${BN_REVIEW_VERIFY_TIMEOUT:-3600}"
 readonly test_title='^test(\([^)]*\))?!?:' test_paths='^(tests|data/mods/TEST_DATA)/'
 readonly schema='{"type":"object","required":["comments","balance"],"properties":{"balance":{"type":"boolean"},"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}'
-readonly verify_schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body","evidence"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"},"evidence":{"type":"string","minLength":1}}}}}}'
+readonly verify_schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body","test_file","fix_file","tag"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"},"test_file":{"type":"string"},"fix_file":{"type":"string"},"tag":{"type":"string"}}}}}}'
 
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
@@ -40,9 +42,10 @@ post_review() {
 }
 
 # review_pr "PR<TAB>SHA<TAB>BASE<TAB>AUTHOR<TAB>TITLE": review the PR head with Claude, then approve it or send its
-# comments to ntfy. Add "PR<TAB>SHA" to the clean list when no comment is left after the check.
+# comments to ntfy. Add "PR<TAB>SHA" to the clean list when the review has no comments.
 review_pr() {
-	local pr sha base author title merge_base out status comments balance prompt id file post_url pr_url
+	local pr sha base author title merge_base out status comments balance prompt id file post_url pr_url ci i comment
+	local evidence links
 	IFS=$'\t' read -r pr sha base author title <<<"$1"
 	post_url="${BN_REVIEW_NTFY_PUBLIC:-http://$(tailscale ip -4 | head -1):8080}/$post_topic"
 	[[ "$post_url" != http://:* ]] || return 2
@@ -89,27 +92,31 @@ review_pr() {
 				Keep a comment only when both of these are true:
 				1. The comment is required. The PR breaks behavior, the build, a test, save data or game data, or a rule in
 				   AGENTS.md or .github/llm_review_guide.md. Drop style preferences, suggestions, questions and guesses.
-				2. The comment is true on this head. Prove it with a test where you can: write a minimal Catch2 test in tests/
-				   that fails because of the defect, then build and run it. Otherwise prove it with quoted code and data lines,
-				   for example a missing #include or a sibling pattern that the PR breaks.
-				   If the comment names a fix, check that the fix fits the code.
-				To build and run tests, run only \`bn-pr-review test "<Catch2 test name or [tag]>"\`. It configures and builds
-				cata_test-tiles of this worktree, then runs it with that filter. If it says that the build lock is busy, stop and return
-				an empty list. The check runs again later. Write files only in tests/.
+				2. A red-green test proves it on this head. Drop a comment that no test can prove.
+				   Write a minimal Catch2 test in a new file tests/NAME.cpp. Tag its TEST_CASE with a tag that no other file
+				   uses, such as [pr_review_NAME]. Write the smallest fix as a patch in git diff format (a/ and b/ paths from
+				   the worktree root, nothing in tests/) to tests/NAME.patch. Then run
+				   \`bn-pr-review check tests/NAME.cpp tests/NAME.patch "[pr_review_NAME]"\`. It builds and runs the tagged tests
+				   on the PR head, where they must fail, then applies the patch and runs them again, where they must pass.
+				   Keep the comment only when the check prints PROVEN. When it fails for a reason other than the defect, fix
+				   the test or the patch and run the check again.
+				To build and run tests while you write them, run \`bn-pr-review test "<Catch2 test name or [tag]>"\`. It configures
+				and builds cata_test-tiles of this worktree, then runs it with that filter. If a command says that the build lock is
+				busy, stop and return an empty list. The check runs again later. Write only new files in tests/.
 				For each kept comment, give the file path, the line number in the new file (an added or changed line inside a
-				diff hunk), the comment in English, and the evidence: the test and its relevant output, or the quoted lines.
+				diff hunk), the comment in English, and the test_file, fix_file and tag that you passed to the check.
 				Correct the line or the text of a comment when it is wrong. Return an empty list when no comment holds.
 				EOF
 		)
 		# Ignore the settings, hooks and CLAUDE.md of the PR and of the user. Keep file tools in the worktree, writes in
-		# tests/, and commands to `bn-pr-review test`. Let one test command run for the whole check, because the first
-		# build is a full build.
+		# tests/, and commands to `bn-pr-review test` and `bn-pr-review check`. Let one test command run for the whole
+		# check, because the first build is a full build.
 		status=0
 		printf 0 >"$state_dir/lock-busy"
 		out=$(cd "$wt" && BASH_DEFAULT_TIMEOUT_MS=$((verify_timeout * 1000)) BASH_MAX_TIMEOUT_MS=$((verify_timeout * 1000)) \
 			timeout -k 60 "$verify_timeout" claude -p --model opus --no-session-persistence \
 			--restricted --safe-mode --strict-mcp-config --tools Read,Grep,Glob,Write,Edit,Bash \
-			--allowedTools 'Write(./tests/**)' 'Edit(./tests/**)' 'Bash(bn-pr-review test *)' \
+			--allowedTools 'Write(./tests/**)' 'Edit(./tests/**)' 'Bash(bn-pr-review test *)' 'Bash(bn-pr-review check *)' \
 			--output-format json --json-schema "$verify_schema" <<<"$prompt") || status=$?
 		# Without a test, opus drops a comment that only a test can prove. If the build lock was busy, retry the head in a
 		# later run instead of sending or approving a review without that comment.
@@ -126,7 +133,29 @@ review_pr() {
 				return 1
 			return 2
 		fi
-		comments=$(jq -c .structured_output.comments <<<"$out")
+		# Run each red-green test again here, because the model can report a test that it did not run. Then push the test to
+		# the fork.
+		git -C "$wt" reset --quiet --hard || return 1
+		ci=true
+		git diff --quiet "$merge_base" "$sha" -- .github || ci=false
+		comments='[]' i=0
+		while IFS= read -r comment; do
+			i=$((i + 1))
+			if ! evidence=$(cd "$wt" && red_green "$comment"); then
+				[[ "$(<"$state_dir/lock-busy")" == 1 ]] && { log "build lock was busy during the red-green test on #$pr"; return 2; }
+				log "dropped a comment on #$pr without a red-green test: $(jq -r '"\(.path):\(.line)"' <<<"$comment")"
+				continue
+			fi
+			links=$(cd "$wt" && push_proof "$(jq -c --arg name "bn-review-$pr-${sha:0:8}-$i" --arg sha "$sha" \
+				--argjson pr "$pr" --argjson ci "$ci" '. + {name: $name, sha: $sha, pr: $pr, ci: $ci}' <<<"$comment")") ||
+				{ log "failed to push the red-green test of #$pr to $fork"; return 2; }
+			comments=$(jq -c --argjson c "$comment" --arg e "$evidence" --arg l "$links" \
+				'. + [$c + {body: ($c.body + $l), evidence: $e}]' <<<"$comments")
+		done < <(jq -c '.structured_output.comments[]' <<<"$out")
+		if [[ "$comments" == "[]" ]]; then
+			log "no comment on #$pr has a red-green test, so not approving #$pr"
+			return
+		fi
 	fi
 	id=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
 	file="$state_dir/pending/$id.json"
@@ -184,6 +213,107 @@ box_test() {
 				./out/build/linux-full/tests/cata_test-tiles -w NoTests "$@"' bash "$@"
 }
 
+# red_green COMMENT: prove a comment ({test_file, fix_file, tag}) in the review worktree. Build and run the tests tagged
+# tag with test_file on the PR head and see them fail, then apply the fix_file patch and see them pass. Set the other new
+# files in tests/ aside meanwhile, so that only the test of this comment builds. Print the failure and the pass.
+red_green() {
+	local test_file fix tag paths f log status=1 aside="$state_dir/aside"
+	local -a moved=()
+	IFS=$'\t' read -r test_file fix tag < <(jq -r '[.test_file, .fix_file, .tag] | @tsv' <<<"$1")
+	[[ "$PWD" == "$wt" ]] || { echo "run bn-pr-review check in $wt" >&2; return 2; }
+	if [[ ! "$test_file" =~ ^tests/[A-Za-z0-9_]+\.cpp$ || ! -f "$test_file" ]] ||
+		git ls-files --error-unmatch -- "$test_file" >/dev/null 2>&1; then
+		echo "NOT PROVEN: the test must be a new file tests/NAME.cpp" >&2
+		return 1
+	fi
+	if [[ ! "$tag" =~ ^\[[A-Za-z0-9_]+\]$ ]] || ! rg -qF -- "$tag" "$test_file" || git grep -qF -- "$tag"; then
+		echo "NOT PROVEN: the tag must be a [tag] that only $test_file uses" >&2
+		return 1
+	fi
+	paths=$([[ "$fix" =~ ^tests/[A-Za-z0-9_]+\.patch$ && -f "$fix" ]] && git apply --numstat -- "$fix" | cut -f3-) || paths=""
+	if [[ -z "$paths" ]] || rg -q '^(tests/|data/mods/TEST_DATA/|\.git)|=>|(^|/)\.\.(/|$)' <<<"$paths" ||
+		git apply --summary -- "$fix" | rg -q 'mode 120000'; then
+		echo "NOT PROVEN: the fix must be a patch tests/NAME.patch that changes files outside tests/ without symlinks" >&2
+		return 1
+	fi
+	git diff --quiet HEAD || { echo "NOT PROVEN: a file of the PR head changed; write only new files in tests/" >&2; return 1; }
+	git apply --check -- "$fix" || { echo "NOT PROVEN: the fix does not apply" >&2; return 1; }
+	while IFS= read -r -d '' f; do
+		[[ "$f" == "$test_file" || "$f" == "$fix" ]] && continue
+		mkdir -p "$aside/${f%/*}" && mv -- "$f" "$aside/$f" && moved+=("$f")
+	done < <(git ls-files -z --others --exclude-standard -- tests)
+	log="$aside/red.log"
+	box_test "$tag" >"$log" 2>&1 || true
+	# Count only a failed test case as red: a failed build or a filter that matches nothing also exits with an error.
+	if rg -q '^test cases:.*\| [1-9][0-9]* failed' "$log" && git apply -- "$fix"; then
+		log="$aside/green.log"
+		box_test "$tag" >"$log" 2>&1 || true
+		git apply -R -- "$fix" || true
+		rg -q '^All tests passed \([0-9]+ assertions? in [1-9][0-9]* test cases?\)' "$log" && status=0
+	fi
+	for f in "${moved[@]}"; do mv -- "$aside/$f" "$f"; done
+	if ((status != 0)); then
+		echo "NOT PROVEN: the tests of $tag must fail on the PR head and pass with $fix. Last output:" >&2
+		tail -n 40 "$log" >&2
+		return 1
+	fi
+	echo "PROVEN: the tests of $tag fail on the PR head and pass with $fix."
+	rg -A8 'FAILED:' "$aside/red.log" | head -n 40 || true
+	rg '^All tests passed' "$log"
+}
+
+# fork_commit SPEC: create a commit on the fork from SPEC ({parent, message, paths}) that sets each path to its file in
+# the worktree, or deletes it when the file is gone. Print its SHA. Use the API, because the git hooks of the BN repo
+# would run scripts of the PR outside the sandbox. Refuse a path through a symlink: the PR code in the sandbox can write
+# one that points at a file of the host.
+fork_commit() {
+	local entries base tree p
+	entries=$(jq -r '.paths[]' <<<"$1" | while IFS= read -r p; do
+		if [[ -e "$p" || -L "$p" ]]; then
+			[[ "$(realpath -e -- "$p")" == "$wt/$p" && -f "$p" ]] || { echo "refusing $p: not a plain file" >&2; exit 1; }
+			jq -n --arg p "$p" --rawfile c "$p" --arg m "$([[ -x "$p" ]] && echo 100755 || echo 100644)" \
+				'{path: $p, mode: $m, type: "blob", content: $c}'
+		else
+			jq -n --arg p "$p" '{path: $p, mode: "100644", type: "blob", sha: null}'
+		fi
+	done | jq -s .) || return 1
+	base=$(gh api "repos/$fork/git/commits/$(jq -r .parent <<<"$1")" -q .tree.sha) || return 1
+	tree=$(jq -n --arg base "$base" --argjson e "$entries" '{base_tree: $base, tree: $e}' |
+		gh api -X POST "repos/$fork/git/trees" --input - -q .sha) || return 1
+	jq --arg tree "$tree" '{message, tree: $tree, parents: [.parent]}' <<<"$1" |
+		gh api -X POST "repos/$fork/git/commits" --input - -q .sha
+}
+
+# push_proof COMMENT: push the PR head with the test of COMMENT ({test_file, fix_file, tag, name, sha, pr, ci}) to the
+# fork branch NAME-red, and with the test and the fix to NAME-green. Run the matrix workflow on both unless ci is false
+# (the PR changes .github/, and the fork has secrets). Print the text that links them for the review comment.
+push_proof() {
+	local test_file fix tag name sha pr ci red green paths b line test_case url="https://github.com/$fork"
+	IFS=$'\t' read -r test_file fix tag name sha pr ci < <(
+		jq -r '[.test_file, .fix_file, .tag, .name, .sha, .pr, .ci] | @tsv' <<<"$1")
+	red=$(fork_commit "$(jq -n --arg p "$sha" --arg m "test: reproduce a review comment on #$pr" --arg f "$test_file" \
+		'{parent: $p, message: $m, paths: [$f]}')") || return 1
+	paths=$(git apply --numstat -- "$fix" | cut -f3- | jq -R . | jq -sc .)
+	git apply -- "$fix" || return 1
+	green=$(fork_commit "$(jq -n --arg p "$red" --arg m "fix: apply the fix of a review comment on #$pr" \
+		--argjson f "$paths" '{parent: $p, message: $m, paths: $f}')")
+	git apply -R -- "$fix" && [[ -n "$green" ]] || return 1
+	for b in red green; do
+		gh api -X POST "repos/$fork/git/refs" -f ref="refs/heads/$name-$b" -f sha="${!b}" >/dev/null ||
+			gh api -X PATCH "repos/$fork/git/refs/heads/$name-$b" -f sha="${!b}" -F force=true >/dev/null || return 1
+		[[ "$ci" != true ]] || gh workflow run matrix.yml -R "$fork" --ref "$name-$b" >/dev/null || return 1
+	done
+	line=$(rg -n -m1 'TEST_CASE' "$test_file" | cut -d: -f1)
+	test_case=$(rg -o -m1 'TEST_CASE\(\s*"([^"]*)"' -r '$1' "$test_file")
+	printf '\n\nTest: [`%s`](%s/blob/%s/%s#L%s), run with `cata_test-tiles "%s"`.' \
+		"$test_case" "$url" "$red" "$test_file" "$line" "$tag"
+	printf ' It fails on this PR head ([commit](%s/commit/%s)' "$url" "$red"
+	[[ "$ci" != true ]] || printf ', [CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-red)' "$url" "$name"
+	printf ') and passes with [this fix](%s/commit/%s)' "$url" "$green"
+	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-green))' "$url" "$name"
+	printf '.'
+}
+
 # Post each pending review whose ID arrives on the post topic. After a restart, ntfy sends old IDs again.
 # Skip an ID that has no pending file.
 listen() {
@@ -238,6 +368,11 @@ mkdir -p "$state_dir/pending" "$state_dir/posted" "$(dirname "$wt")"
 touch "$state_dir/reviewed" "$state_dir/failed" "$state_dir/clean"
 [[ "${1:-}" == listen ]] && { listen; exit; }
 [[ "${1:-}" == test ]] && { shift; box_test "$@"; exit; }
+if [[ "${1:-}" == check ]]; then
+	(($# == 4)) || { echo "usage: bn-pr-review check tests/NAME.cpp tests/NAME.patch '[tag]'" >&2; exit 2; }
+	red_green "$(jq -n --arg t "$2" --arg f "$3" --arg g "$4" '{test_file: $t, fix_file: $f, tag: $g}')"
+	exit
+fi
 exec 9>"$state_dir/lock"
 flock -n 9 || { log "skipping, another run is active"; exit 0; }
 cd "$repo"
