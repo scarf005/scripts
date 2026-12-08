@@ -7,7 +7,8 @@
 # its CI on them, and link both in the comment. Do not approve a PR when the review had comments and none of them got a
 # red-green test. Run `bn-pr-review listen` to post a review as a GitHub review when you press its button. Squash-merge
 # a `test:` PR that changes only test files when its head got a review with no comments and all its CI checks passed.
-# Delete the fork branches of a PR once it is closed or merged.
+# Delete the fork branches of a PR once it is closed or merged. With BN_REVIEW_FIX=1, push the tests and fixes of the
+# proven comments that falsify-claim verifies to the PR branch when they pass together.
 set -euo pipefail
 
 readonly base_repo="cataclysmbn/Cataclysm-BN" fork="scarf005/Cataclysm-BN"
@@ -16,7 +17,7 @@ readonly state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bn-pr-review"
 # Keep the worktree under the ccache base_dir (~/repo), so that its builds get hits from the other BN builds.
 readonly wt="$repo-worktrees/bn-pr-review"
 readonly model="${BN_REVIEW_MODEL:-opus}"
-readonly days="${BN_REVIEW_DAYS:-7}" max_reviews="${BN_REVIEW_MAX:-5}"
+readonly days="${BN_REVIEW_DAYS:-7}" max_reviews="${BN_REVIEW_MAX:-5}" fix_mode="${BN_REVIEW_FIX:-0}"
 readonly ntfy="${BN_REVIEW_NTFY:-http://127.0.0.1:8080}" topic="${BN_REVIEW_TOPIC:-github}"
 readonly post_topic="${BN_REVIEW_POST_TOPIC:-bn-review-post}"
 readonly build_lock="${XDG_RUNTIME_DIR:-/run/user/$UID}/bn-build.lock" verify_timeout="${BN_REVIEW_VERIFY_TIMEOUT:-3600}"
@@ -42,12 +43,13 @@ post_review() {
 		gh api -X POST "repos/$base_repo/pulls/$pr/reviews" --input - >/dev/null
 }
 
-# review_pr "PR<TAB>SHA<TAB>BASE<TAB>AUTHOR<TAB>TITLE": review the PR head with Claude, then approve it or send its
-# comments to ntfy. Add "PR<TAB>SHA" to the clean list when the review has no comments.
+# review_pr "PR<TAB>SHA<TAB>BASE<TAB>AUTHOR<TAB>BRANCH<TAB>HEAD_URL<TAB>PUSH<TAB>TITLE": review the PR head with Claude,
+# then approve it or send its comments to ntfy. Add "PR<TAB>SHA" to the clean list when the review has no comments.
+# PUSH is true when I can push to BRANCH of HEAD_URL.
 review_pr() {
-	local pr sha base author title merge_base out status comments balance prompt id file post_url pr_url ci i comment
-	local evidence links
-	IFS=$'\t' read -r pr sha base author title <<<"$1"
+	local pr sha base author branch head_url push title merge_base out status comments balance prompt id file post_url
+	local pr_url ci i comment evidence links
+	IFS=$'\t' read -r pr sha base author branch head_url push title <<<"$1"
 	post_url="${BN_REVIEW_NTFY_PUBLIC:-http://$(tailscale ip -4 | head -1):8080}/$post_topic"
 	[[ "$post_url" != http://:* ]] || return 2
 	git fetch --quiet upstream "$base" "pull/$pr/head" || return 1
@@ -151,11 +153,22 @@ review_pr() {
 				--argjson pr "$pr" --argjson ci "$ci" '. + {name: $name, sha: $sha, pr: $pr, ci: $ci}' <<<"$comment")") ||
 				{ log "failed to push the red-green test of #$pr to $fork"; return 2; }
 			comments=$(jq -c --argjson c "$comment" --arg e "$evidence" --arg l "$links" \
-				'. + [$c + {body: ($c.body + $l), evidence: $e}]' <<<"$comments")
+				'. + [$c + {body: ($c.body + $l), claim: $c.body, evidence: $e}]' <<<"$comments")
 		done < <(jq -c '.structured_output.comments[]' <<<"$out")
 		if [[ "$comments" == "[]" ]]; then
 			log "no comment on #$pr has a red-green test, so not approving #$pr"
 			return
+		fi
+		# Never fix a head that is a fix commit this script pushed.
+		if [[ "$fix_mode" == 1 && "$push" == true ]] && ! rg -qxF "$pr"$'\t'"$sha" "$state_dir/fixed"; then
+			status=0
+			fix_pr "$(jq -n --argjson pr "$pr" --arg sha "$sha" --arg branch "$branch" --arg url "$head_url" \
+				--argjson comments "$comments" '{pr: $pr, sha: $sha, branch: $branch, url: $url, comments: $comments}')" ||
+				status=$?
+			((status != 2)) || return 2
+			((status != 0)) || comments=$(jq -c --argjson t "$fixed_tags" --arg u "$fix_url" \
+				'map(if .tag | IN($t[]) then .body += "\n\nI pushed this fix to the PR in [this commit](\($u))." else . end)' \
+				<<<"$comments")
 		fi
 	fi
 	id=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
@@ -263,6 +276,62 @@ red_green() {
 	rg '^All tests passed' "$log"
 }
 
+# fix_pr SPEC: push the fixes of the proven comments in SPEC ({pr, sha, branch, url, comments}) to the PR branch. Keep
+# the comments whose claim falsify-claim verifies, apply their fixes, and run all their tags with only their tests: the
+# tests must pass. Commit the tests and the fixes on the fork, then push the commit to the PR branch with a lease on the
+# reviewed head. Set fix_url and fixed_tags (a JSON array). Return 2 when the build lock was busy.
+fix_pr() {
+	local pr sha branch url comment keep='[]' f paths commit name log="$state_dir/aside/fix.log" msg
+	IFS=$'\t' read -r pr sha branch url < <(jq -r '[.pr, .sha, .branch, .url] | @tsv' <<<"$1")
+	while IFS= read -r comment; do
+		if falsify-claim --repo "$wt" "$(jq -r --arg sha "$sha" '"On commit \($sha) of Cataclysm-BN, the test \(.test_file)
+fails, and the patch \(.fix_file) fixes this defect at \(.path):\(.line): \(.claim)"' <<<"$comment")" >/dev/null; then
+			keep=$(jq -c --argjson c "$comment" '. + [$c]' <<<"$keep")
+		else
+			log "falsify-claim did not verify a comment on #$pr: $(jq -r '"\(.path):\(.line)"' <<<"$comment")"
+		fi
+	done < <(jq -c '.comments[]' <<<"$1")
+	[[ "$keep" != "[]" ]] || return 1
+	# Remove the tests and patches of the other comments, so that only the kept tests build.
+	while IFS= read -r -d '' f; do
+		jq -e --arg f "$f" 'any(.[]; .test_file == $f or .fix_file == $f)' <<<"$keep" >/dev/null ||
+			git -C "$wt" clean --quiet -f -- "$f"
+	done < <(git -C "$wt" ls-files -z --others --exclude-standard -- tests)
+	while IFS= read -r f; do
+		git -C "$wt" apply -- "$f" || { log "the fixes of #$pr do not apply together"; git -C "$wt" reset --quiet --hard; return 1; }
+	done < <(jq -r '.[].fix_file' <<<"$keep")
+	(cd "$wt" && box_test "$(jq -r 'map(.tag) | join(",")' <<<"$keep")") >"$log" 2>&1 || true
+	if ! rg -q '^All tests passed \([0-9]+ assertions? in [1-9][0-9]* test cases?\)' "$log"; then
+		git -C "$wt" reset --quiet --hard
+		[[ "$(<"$state_dir/lock-busy")" == 1 ]] && { log "build lock was busy during the fix of #$pr"; return 2; }
+		log "the fixes of #$pr fail together, see $log"
+		return 1
+	fi
+	paths=$(cd "$wt" && { jq -r '.[].test_file' <<<"$keep"; jq -r '.[].fix_file' <<<"$keep" |
+		xargs -d '\n' git apply --numstat -- | cut -f3-; } | jq -R . | jq -sc unique)
+	msg=$(jq -r --argjson pr "$pr" '"fix: apply the review fixes for #\($pr)\n\n" +
+		(map("- \(.path):\(.line): \(.claim | split("\n")[0])") | join("\n"))' <<<"$keep")
+	commit=$(cd "$wt" && fork_commit "$(jq -n --arg p "$sha" --arg m "$msg" --argjson f "$paths" \
+		'{parent: $p, message: $m, paths: $f}')")
+	git -C "$wt" reset --quiet --hard
+	[[ -n "$commit" ]] || return 1
+	name="bn-review-$pr-${sha:0:8}-fix"
+	fork_ref "$name" "$commit" && git fetch --quiet origin "refs/heads/$name" || return 1
+	# The fix commit is a child of the reviewed head, so this push fails when the author pushed meanwhile.
+	git push --quiet --force-with-lease="refs/heads/$branch:$sha" "$url" "$commit:refs/heads/$branch" ||
+		{ log "failed to push the fix of #$pr to $branch"; return 1; }
+	printf '%s\t%s\n' "$pr" "$commit" >>"$state_dir/fixed"
+	fix_url="https://github.com/$base_repo/pull/$pr/commits/$commit"
+	fixed_tags=$(jq -c 'map(.tag)' <<<"$keep")
+	log "pushed the fix of $(jq length <<<"$keep") comments to #$pr: $sha -> $commit"
+}
+
+# fork_ref NAME SHA: point the fork branch NAME at SHA.
+fork_ref() {
+	gh api -X POST "repos/$fork/git/refs" -f ref="refs/heads/$1" -f sha="$2" >/dev/null ||
+		gh api -X PATCH "repos/$fork/git/refs/heads/$1" -f sha="$2" -F force=true >/dev/null
+}
+
 # fork_commit SPEC: create a commit on the fork from SPEC ({parent, message, paths}) that sets each path to its file in
 # the worktree, or deletes it when the file is gone. Print its SHA. Use the API, because the git hooks of the BN repo
 # would run scripts of the PR outside the sandbox. Refuse a path through a symlink: the PR code in the sandbox can write
@@ -300,8 +369,7 @@ push_proof() {
 		--argjson f "$paths" '{parent: $p, message: $m, paths: $f}')")
 	git apply -R -- "$fix" && [[ -n "$green" ]] || return 1
 	for b in red green; do
-		gh api -X POST "repos/$fork/git/refs" -f ref="refs/heads/$name-$b" -f sha="${!b}" >/dev/null ||
-			gh api -X PATCH "repos/$fork/git/refs/heads/$name-$b" -f sha="${!b}" -F force=true >/dev/null || return 1
+		fork_ref "$name-$b" "${!b}" || return 1
 		[[ "$ci" != true ]] || gh workflow run matrix.yml -R "$fork" --ref "$name-$b" >/dev/null || return 1
 	done
 	line=$(rg -n -m1 'TEST_CASE' "$test_file" | cut -d: -f1)
@@ -379,8 +447,8 @@ merge_test_prs() {
 		done
 }
 
-mkdir -p "$state_dir/pending" "$state_dir/posted" "$(dirname "$wt")"
-touch "$state_dir/reviewed" "$state_dir/failed" "$state_dir/clean"
+mkdir -p "$state_dir/pending" "$state_dir/posted" "$state_dir/aside" "$(dirname "$wt")"
+touch "$state_dir/reviewed" "$state_dir/failed" "$state_dir/clean" "$state_dir/fixed"
 [[ "${1:-}" == listen ]] && { listen; exit; }
 [[ "${1:-}" == test ]] && { shift; box_test "$@"; exit; }
 [[ "${1:-}" == cleanup ]] && { cleanup; exit; }
@@ -397,9 +465,11 @@ me=$(gh api user -q .login)
 readonly me
 prs=$(gh pr list -R "$base_repo" --state open --limit 100 \
 	--search "draft:false updated:>=$(date -d "-$days days" +%F) sort:updated-desc" \
-	--json number,headRefOid,baseRefName,author,title |
+	--json number,headRefOid,baseRefName,author,headRefName,headRepository,headRepositoryOwner,maintainerCanModify,title |
 	jq -r --arg me "$me" --arg title "$test_title" '.[] | select(.author.login != $me or (.title | test($title)))
-		| [.number, .headRefOid, .baseRefName, .author.login, .title] | @tsv')
+		| [.number, .headRefOid, .baseRefName, .author.login, .headRefName,
+			"https://github.com/\(.headRepositoryOwner.login)/\(.headRepository.name).git",
+			(.maintainerCanModify or .headRepositoryOwner.login == $me), .title] | @tsv')
 count=0
 while IFS= read -r -u 3 row; do
 	[[ -n "$row" ]] || continue
