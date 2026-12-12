@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Rebase my open Cataclysm-BN PRs that GitHub marks CONFLICTING onto their base, then force-push them.
-# Move PRs stacked on a rebased PR onto its new head.
+# Move PRs stacked on a rebased PR onto its new head. Rebase a PR only when its head has a merge conflict with the
+# new base. Skip a PR that GitHub marks CONFLICTING but that has no conflict in `git merge-tree`.
 # Resolve conflicts with claude -p: try sonnet first, then opus. Push with a lease from this script.
 # For the other PRs, wait until CI ends. Rerun failed CI jobs that show a GitHub runner error.
 # Fix the other CI failures with claude -p. Try each PR head once and never fix a CI fix commit this script pushed.
@@ -65,7 +66,8 @@ resolve_with_claude() {
 }
 
 # rebase_pr PR BRANCH HEAD_URL ONTO [UPSTREAM]: rebase the commits of the remote head after UPSTREAM
-# (default ONTO) onto ONTO and push them. Set old_oid and new_oid.
+# (default ONTO) onto ONTO and push them. Set old_oid and new_oid. If `git merge-tree` finds no conflict
+# between the head and ONTO, do not rebase and return 2.
 rebase_pr() {
 	local pr=$1 branch=$2 head_url=$3 onto=$4 upstream=${5:-$4}
 	local wt="$work_dir/pr-$pr" url="https://github.com/$base_repo/pull/$pr" key ok=0
@@ -76,6 +78,11 @@ rebase_pr() {
 	for upstream in $(cat "$state_dir/parent-$pr" 2>/dev/null) "$upstream" "$onto"; do
 		git merge-base --is-ancestor "$upstream" "$old_oid" 2>/dev/null && break
 	done
+	if git merge-tree --write-tree --quiet "$onto" "$old_oid"; then
+		log "#$pr: no merge conflict with ${onto:0:10}, not rebasing"
+		: >"$state_dir/parent-$pr"
+		return 2
+	fi
 	key="$old_oid $onto"
 	if [[ -f "$state_dir/$pr" && "$(<"$state_dir/$pr")" == "$key" ]]; then
 		log "#$pr: skipping, this head and base failed before"
@@ -347,12 +354,13 @@ handle_ci_failures() {
 
 # Move every open PR based on BRANCH from its old parent head onto the new one, then its own children.
 restack() {
-	local branch=$1 old=$2 new=$3 pr child base head_url
+	local branch=$1 old=$2 new=$3 pr child base head_url rc
 	while IFS=$'\t' read -r -u 3 pr child base head_url _; do
 		[[ "$base" == "$branch" ]] || continue
-		if rebase_pr "$pr" "$child" "$head_url" "$new" "$old"; then
+		rebase_pr "$pr" "$child" "$head_url" "$new" "$old" && rc=0 || rc=$?
+		if ((rc == 0)); then
 			restack "$child" "$old_oid" "$new_oid"
-		elif [[ ! -s "$state_dir/parent-$pr" ]]; then
+		elif ((rc == 1)) && [[ ! -s "$state_dir/parent-$pr" ]]; then
 			# Keep the parent head the child still sits on, so a later run moves only the child commits.
 			printf '%s\n' "$old" >"$state_dir/parent-$pr"
 		fi
