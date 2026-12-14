@@ -151,7 +151,7 @@ review_pr() {
 			fi
 			links=$(cd "$wt" && push_proof "$(jq -c --arg name "bn-review-$pr-${sha:0:8}-$i" --arg sha "$sha" \
 				--argjson pr "$pr" --argjson ci "$ci" '. + {name: $name, sha: $sha, pr: $pr, ci: $ci}' <<<"$comment")") ||
-				{ log "failed to push the red-green test of #$pr to $fork"; return 2; }
+				{ log "failed to push the red-green test of #$pr to $fork"; return 1; }
 			comments=$(jq -c --argjson c "$comment" --arg e "$evidence" --arg l "$links" \
 				'. + [$c + {body: ($c.body + $l), claim: $c.body, evidence: $e}]' <<<"$comments")
 		done < <(jq -c '.structured_output.comments[]' <<<"$out")
