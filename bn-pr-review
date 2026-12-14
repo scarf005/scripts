@@ -26,10 +26,11 @@ readonly lock_wait="${BN_REVIEW_LOCK_WAIT:-10800}"
 readonly test_title='^test(\([^)]*\))?!?:' test_paths='^(tests|data/mods/TEST_DATA)/'
 readonly schema='{"type":"object","required":["comments","balance"],"properties":{"balance":{"type":"boolean"},"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}'
 readonly verify_schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body","test_file","fix_file","tag"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"},"test_file":{"type":"string"},"fix_file":{"type":"string"},"tag":{"type":"string"}}}}}}'
-readonly comment_style='Write each comment as one or two short plain sentences: the defect and what it breaks, then the
-fix. Leave out background, the code path that leads there, a restatement of the diff and hedging. List other places
-with the same bug at the end, as names only. Example: "`lajatang` has no `REACH_ATTACK` flag, so its `CUT_REACH` attack
-never fires. Add the flag."'
+readonly comment_style='Write each comment in at most two short sentences. Say what a player, modder or developer sees go
+wrong, then tell the author what to change. Make a person the subject or write an imperative. Never make code or data the
+subject of a verb, except to say that it breaks or fails. Leave out background, the code path, a restatement of the
+diff and hedging. Put other places with the same bug at the end, as names only. Example: "Players cannot use the
+`CUT_REACH` attack without `REACH_ATTACK` in `flags`. Add the flag."'
 
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
@@ -109,7 +110,7 @@ review_pr() {
 				   the worktree root, nothing in tests/) to tests/NAME.patch. Then run
 				   \`bn-pr-review check tests/NAME.cpp tests/NAME.patch "[pr_review_NAME]"\`. It builds and runs the tagged tests
 				   on the PR head, where they must fail, then applies the patch and runs them again, where they must pass.
-				   Keep the fix to one hunk of one file when you can, because the review posts it as a suggestion.
+				   Keep the fix to one hunk of one file when you can, so that I can post it as a suggestion.
 				   Keep the comment only when the check prints PROVEN. When it fails for a reason other than the defect, fix
 				   the test or the patch and run the check again.
 				To build and run tests while you write them, run \`bn-pr-review test "<Catch2 test name or [tag]>"\`. It configures
@@ -169,7 +170,7 @@ review_pr() {
 				log "dropped a comment on #$pr without a red-green test: $(jq -r '"\(.path):\(.line)"' <<<"$comment")"
 				continue
 			fi
-			# Post the fix as a suggestion in place of the text when it fits in one. Keep the text for ntfy and fix commits.
+			# Post the fix as a suggestion in place of the text when the fix is one hunk. Keep the text for ntfy and fix commits.
 			comment=$(jq -c --argjson s "$(cd "$wt" && suggestion "$(jq -r .fix_file <<<"$comment")" pr.diff || echo '{}')" \
 				'. + {claim: .body} + $s' <<<"$comment")
 			links=$(cd "$wt" && push_proof "$(jq -c --arg name "bn-review-$pr-${sha:0:8}-$i" --arg sha "$sha" \
@@ -191,7 +192,7 @@ review_pr() {
 				status=$?
 			((status != 2)) || return 2
 			((status != 0)) || comments=$(jq -c --argjson t "$fixed_tags" --arg u "$fix_url" \
-				'map(if .tag | IN($t[]) then .body += "\n\nFix pushed in [this commit](\($u))." else . end)' \
+				'map(if .tag | IN($t[]) then .body += "\n\nI pushed the fix in [this commit](\($u))." else . end)' \
 				<<<"$comments")
 		fi
 	fi
@@ -438,10 +439,10 @@ push_proof() {
 	done
 	line=$(rg -n -m1 'TEST_CASE' "$test_file" | cut -d: -f1)
 	test_case=$(rg -o -m1 'TEST_CASE\(\s*"([^"]*)"' -r '$1' "$test_file")
-	printf '\n\nTest [`%s`](%s/blob/%s/%s#L%s): fails [before](%s/commit/%s)' \
+	printf '\n\nTest [`%s`](%s/blob/%s/%s#L%s): red on [this head](%s/commit/%s)' \
 		"$test_case" "$url" "$red" "$test_file" "$line" "$url" "$red"
 	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-red))' "$url" "$name"
-	printf ', passes [after](%s/commit/%s)' "$url" "$green"
+	printf ', green with [the fix](%s/commit/%s)' "$url" "$green"
 	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-green))' "$url" "$name"
 	printf '.'
 }
