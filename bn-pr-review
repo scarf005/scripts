@@ -26,11 +26,10 @@ readonly lock_wait="${BN_REVIEW_LOCK_WAIT:-10800}"
 readonly test_title='^test(\([^)]*\))?!?:' test_paths='^(tests|data/mods/TEST_DATA)/'
 readonly schema='{"type":"object","required":["comments","balance"],"properties":{"balance":{"type":"boolean"},"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}'
 readonly verify_schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body","test_file","fix_file","tag"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"},"test_file":{"type":"string"},"fix_file":{"type":"string"},"tag":{"type":"string"}}}}}}'
-readonly comment_style='Write each comment in at most two short sentences. Say what a player, modder or developer sees go
-wrong, then tell the author what to change. Make a person the subject or write an imperative. Never make code or data the
-subject of a verb, except to say that it breaks or fails. Leave out background, the code path, a restatement of the
-diff and hedging. Put other places with the same bug at the end, as names only. Example: "Players cannot use the
-`CUT_REACH` attack without `REACH_ATTACK` in `flags`. Add the flag."'
+readonly comment_style='Write each comment as a maintainer types it in a hurry: one short line on the line that has to
+change, with the broken rule or the failing case, such as "`CUT_REACH` requires `REACH_ATTACK`" or "`at()` throws when
+`var_value` is missing". Add the fix only when that line leaves it unclear. Name other places with the same bug as a
+list of names. Leave out background, the code path, consequences the reader can infer and hedging.'
 
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
