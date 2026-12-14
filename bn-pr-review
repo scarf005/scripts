@@ -433,10 +433,10 @@ push_proof() {
 	done
 	line=$(rg -n -m1 'TEST_CASE' "$test_file" | cut -d: -f1)
 	test_case=$(rg -o -m1 'TEST_CASE\(\s*"([^"]*)"' -r '$1' "$test_file")
-	printf '\n\nTest [`%s`](%s/blob/%s/%s#L%s): [red](%s/commit/%s)' \
-		"$test_case" "$url" "$red" "$test_file" "$line" "$url" "$red"
+	printf '\n\nTest [`%s`](%s/blob/%s/%s#L%s) fails: [%s](%s/commit/%s)' \
+		"$test_case" "$url" "$red" "$test_file" "$line" "${red:0:7}" "$url" "$red"
 	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-red))' "$url" "$name"
-	printf ', [green](%s/commit/%s)' "$url" "$green"
+	printf ', passes: [%s](%s/commit/%s)' "${green:0:7}" "$url" "$green"
 	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-green))' "$url" "$name"
 	printf '.'
 }
