@@ -21,6 +21,7 @@ readonly days="${BN_REVIEW_DAYS:-7}" max_reviews="${BN_REVIEW_MAX:-5}" fix_mode=
 readonly ntfy="${BN_REVIEW_NTFY:-http://127.0.0.1:8080}" topic="${BN_REVIEW_TOPIC:-github}"
 readonly post_topic="${BN_REVIEW_POST_TOPIC:-bn-review-post}"
 readonly build_lock="${XDG_RUNTIME_DIR:-/run/user/$UID}/bn-build.lock" verify_timeout="${BN_REVIEW_VERIFY_TIMEOUT:-3600}"
+readonly lock_wait="${BN_REVIEW_LOCK_WAIT:-10800}"
 readonly test_title='^test(\([^)]*\))?!?:' test_paths='^(tests|data/mods/TEST_DATA)/'
 readonly schema='{"type":"object","required":["comments","balance"],"properties":{"balance":{"type":"boolean"},"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}'
 readonly verify_schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body","test_file","fix_file","tag"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"},"test_file":{"type":"string"},"fix_file":{"type":"string"},"tag":{"type":"string"}}}}}}'
@@ -114,6 +115,15 @@ review_pr() {
 		# Ignore the settings, hooks and CLAUDE.md of the PR and of the user. Keep file tools in the worktree, writes in
 		# tests/, and commands to `bn-pr-review test` and `bn-pr-review check`. Let one test command run for the whole
 		# check, because the first build is a full build.
+		# Hold the build lock from here to the end of the review. The agent lanes queue many builds on it, and a check
+		# that takes it once per build lost it to them and gave up after 15 minutes. Wait for it before starting opus,
+		# so that a busy lock costs no tokens. The main loop releases it.
+		exec 8>"$build_lock"
+		if ! flock -w "$lock_wait" 8; then
+			log "build lock stayed busy for ${lock_wait}s before the comment check on #$pr, retrying in a later run"
+			return 2
+		fi
+		export BN_REVIEW_LOCK_HELD=1
 		status=0
 		printf 0 >"$state_dir/lock-busy"
 		out=$(cd "$wt" && BASH_DEFAULT_TIMEOUT_MS=$((verify_timeout * 1000)) BASH_MAX_TIMEOUT_MS=$((verify_timeout * 1000)) \
@@ -156,7 +166,8 @@ review_pr() {
 				'. + [$c + {body: ($c.body + $l), claim: $c.body, evidence: $e}]' <<<"$comments")
 		done < <(jq -c '.structured_output.comments[]' <<<"$out")
 		if [[ "$comments" == "[]" ]]; then
-			log "no comment on #$pr has a red-green test, so not approving #$pr"
+			log "no comment on #$pr has a red-green test, so not approving #$pr (opus kept" \
+				"$(jq '.structured_output.comments | length' <<<"$out") in $(jq '.num_turns' <<<"$out") turns)"
 			return
 		fi
 		# Never fix a head that is a fix commit this script pushed.
@@ -210,12 +221,15 @@ box_test() {
 		"$(dirname "$(readlink -f "$(command -v ninja)")")"; do
 		tools+=(--ro-bind-try "$dir" "$dir")
 	done
-	# Other BN builds share the lock. Give up after 15 minutes, and mark the check for a retry in a later run.
-	exec 8>"$build_lock"
-	if ! flock -w 900 8; then
-		printf 1 >"$state_dir/lock-busy"
-		echo "the build lock is busy, stop and return an empty list" >&2
-		return 1
+	# Other BN builds share the lock. Give up after 15 minutes, and mark the check for a retry in a later run. Skip it
+	# when the comment check of review_pr holds it: a second open of the lock file would wait on that lock forever.
+	if [[ "${BN_REVIEW_LOCK_HELD:-}" != 1 ]]; then
+		exec 8>"$build_lock"
+		if ! flock -w 900 8; then
+			printf 1 >"$state_dir/lock-busy"
+			echo "the build lock is busy, stop and return an empty list" >&2
+			return 1
+		fi
 	fi
 	bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs "$HOME" \
 		--bind "$wt" "$wt" --ro-bind "$wt/.git" "$wt/.git" "${tools[@]}" \
@@ -481,6 +495,8 @@ while IFS= read -r -u 3 row; do
 	((count++ < max_reviews)) || break
 	status=0
 	review_pr "$row" || status=$?
+	exec 8>&-
+	unset BN_REVIEW_LOCK_HELD
 	# Stop this run on any failure. Do not count status 2 (the review failed, often on a usage limit, or no tailscale IP) against the PR head.
 	# Skip a PR head after its second other failure.
 	((status == 0)) && printf '%s\n' "$key" >>"$state_dir/reviewed" && continue
