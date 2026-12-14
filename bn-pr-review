@@ -4,11 +4,12 @@
 # does not change game balance. When the review has comments, send them to ntfy with a button. Before that, let opus
 # keep only the required comments that it proves with a red-green test: a Catch2 test that fails on the PR head and passes
 # with a fix. Run that test again for each comment without the model, push the red and green commits to the fork, run
-# its CI on them, and link both in the comment. Do not approve a PR when the review had comments and none of them got a
-# red-green test. Run `bn-pr-review listen` to post a review as a GitHub review when you press its button. Squash-merge
-# a `test:` PR that changes only test files when its head got a review with no comments and all its CI checks passed.
-# Delete the fork branches of a PR once it is closed or merged. With BN_REVIEW_FIX=1, push the tests and fixes of the
-# proven comments that falsify-claim verifies to the PR branch when they pass together.
+# its CI on them, and link both in the comment. Post the fix as a suggestion when it fits in one. Do not approve a PR
+# when the review had comments and none of them got a red-green test. Run `bn-pr-review listen` to post a review as a
+# GitHub review when you press its button. Squash-merge a `test:` PR that changes only test files when its head got a
+# review with no comments and all its CI checks passed. Delete the fork branches of a PR once it is closed or merged.
+# With BN_REVIEW_FIX=1, push the tests and fixes of the proven comments that falsify-claim verifies to the PR branch
+# when they pass together.
 set -euo pipefail
 
 readonly base_repo="cataclysmbn/Cataclysm-BN" fork="scarf005/Cataclysm-BN"
@@ -25,9 +26,10 @@ readonly lock_wait="${BN_REVIEW_LOCK_WAIT:-10800}"
 readonly test_title='^test(\([^)]*\))?!?:' test_paths='^(tests|data/mods/TEST_DATA)/'
 readonly schema='{"type":"object","required":["comments","balance"],"properties":{"balance":{"type":"boolean"},"comments":{"type":"array","items":{"type":"object","required":["path","line","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"}}}}}}'
 readonly verify_schema='{"type":"object","required":["comments"],"properties":{"comments":{"type":"array","items":{"type":"object","required":["path","line","body","test_file","fix_file","tag"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"body":{"type":"string"},"test_file":{"type":"string"},"fix_file":{"type":"string"},"tag":{"type":"string"}}}}}}'
-readonly comment_style='Keep each comment terse but readable: at most three short sentences that say what breaks, one
-concrete case when it helps, and the fix. Name other places with the same bug in one clause. Do not restate the diff,
-hedge or explain background.'
+readonly comment_style='Write each comment as one or two short plain sentences: the defect and what it breaks, then the
+fix. Leave out background, the code path that leads there, a restatement of the diff and hedging. List other places
+with the same bug at the end, as names only. Example: "`lajatang` has no `REACH_ATTACK` flag, so its `CUT_REACH` attack
+never fires. Add the flag."'
 
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
@@ -41,7 +43,8 @@ publish() { jq -n --arg topic "$topic" "$@" | xh --quiet --timeout 10 POST "$ntf
 post_review() {
 	local pr
 	pr=$(jq -r .pr "$1")
-	jq '{commit_id: .sha, event, comments: [.comments[] | {path, line, side: "RIGHT", body}]}' "$1" |
+	jq '{commit_id: .sha, event, comments: [.comments[] | {path, line, side: "RIGHT", body} +
+		(if .start_line then {start_line, start_side: "RIGHT"} else {} end)]}' "$1" |
 		gh api -X POST "repos/$base_repo/pulls/$pr/reviews" --input - >/dev/null ||
 		jq '{commit_id: .sha, event, body: ([.comments[] | "`\(.path):\(.line)`\n\n\(.body)"] | join("\n\n---\n\n"))}' "$1" |
 		gh api -X POST "repos/$base_repo/pulls/$pr/reviews" --input - >/dev/null
@@ -106,6 +109,7 @@ review_pr() {
 				   the worktree root, nothing in tests/) to tests/NAME.patch. Then run
 				   \`bn-pr-review check tests/NAME.cpp tests/NAME.patch "[pr_review_NAME]"\`. It builds and runs the tagged tests
 				   on the PR head, where they must fail, then applies the patch and runs them again, where they must pass.
+				   Keep the fix to one hunk of one file when you can, because the review posts it as a suggestion.
 				   Keep the comment only when the check prints PROVEN. When it fails for a reason other than the defect, fix
 				   the test or the patch and run the check again.
 				To build and run tests while you write them, run \`bn-pr-review test "<Catch2 test name or [tag]>"\`. It configures
@@ -165,11 +169,14 @@ review_pr() {
 				log "dropped a comment on #$pr without a red-green test: $(jq -r '"\(.path):\(.line)"' <<<"$comment")"
 				continue
 			fi
+			# Post the fix as a suggestion in place of the text when it fits in one. Keep the text for ntfy and fix commits.
+			comment=$(jq -c --argjson s "$(cd "$wt" && suggestion "$(jq -r .fix_file <<<"$comment")" pr.diff || echo '{}')" \
+				'. + {claim: .body} + $s' <<<"$comment")
 			links=$(cd "$wt" && push_proof "$(jq -c --arg name "bn-review-$pr-${sha:0:8}-$i" --arg sha "$sha" \
 				--argjson pr "$pr" --argjson ci "$ci" '. + {name: $name, sha: $sha, pr: $pr, ci: $ci}' <<<"$comment")") ||
 				{ log "failed to push the red-green test of #$pr to $fork"; return 1; }
 			comments=$(jq -c --argjson c "$comment" --arg e "$evidence" --arg l "$links" \
-				'. + [$c + {body: ($c.body + $l), claim: $c.body, evidence: $e}]' <<<"$comments")
+				'. + [$c + {body: ($c.body + $l), evidence: $e}]' <<<"$comments")
 		done < <(jq -c '.structured_output.comments[]' <<<"$out")
 		if [[ "$comments" == "[]" ]]; then
 			log "no comment on #$pr has a red-green test, so not approving #$pr (opus kept" \
@@ -205,7 +212,7 @@ review_pr() {
 	publish --arg title "#$pr $title" --arg id "$id" --slurpfile review "$file" \
 		--arg post_url "$post_url" \
 		--arg pr_url "$pr_url" '{topic: $topic, title: $title, click: $pr_url,
-			message: ([$review[0].comments[] | "\(.path):\(.line)\n\(.body)\nevidence: \(.evidence[0:300])"] | join("\n\n"))[0:3500],
+			message: ([$review[0].comments[] | "\(.path):\(.line)\n\(.claim)\nevidence: \(.evidence[0:300])"] | join("\n\n"))[0:3500],
 			actions: [{action: "http", label: "리뷰 게시", url: $post_url, method: "POST", body: $id, clear: true},
 				{action: "view", label: "PR", url: $pr_url}]}' || return 1
 	log "sent #$pr review $id with $(jq '.comments | length' "$file") comments to ntfy"
@@ -294,6 +301,42 @@ red_green() {
 	echo "PROVEN: the tests of $tag fail on the PR head and pass with $fix."
 	rg -A8 'FAILED:' "$aside/red.log" | head -n 40 || true
 	rg '^All tests passed' "$log"
+}
+
+# suggestion FIX DIFF: print the anchor and body ({path, line, start_line?, body}) of a review comment that suggests the
+# fix patch FIX. Fail when FIX has more than one hunk, or when the lines it replaces are not inside one hunk of the PR
+# diff DIFF: GitHub takes a suggestion only on the lines of one diff hunk. Anchor a pure insertion on a line next to it.
+suggestion() {
+	local path start end text fence='```'
+	{ IFS=$'\t' read -r path start end && text=$(cat); } < <(awk '
+		/^diff --git / { if (++files > 1) bad = 1; next }
+		!hunks && /^\+\+\+ b\// { path = substr($0, 7); next }
+		/^@@ / { if (++hunks > 1) bad = 1; split($2, o, ","); old = substr(o[1], 2); next }
+		hunks != 1 || /^\\/ { next }
+		{
+			k[++n] = substr($0, 1, 1); t[n] = substr($0, 2); no[n] = old
+			if (k[n] != "+") old++
+			if (k[n] != " ") { if (!f) f = n; l = n }
+		}
+		END {
+			if (bad || path == "" || !f) exit 1
+			for (i = f; i <= l; i++) if (k[i] != "+") { if (!s) s = no[i]; e = no[i] }
+			if (!s) { if (f > 1) f--; else if (l < n) l++; else exit 1 }
+			s = 0
+			for (i = f; i <= l; i++) if (k[i] != "+") { if (!s) s = no[i]; e = no[i] }
+			print path "\t" s "\t" e
+			for (i = f; i <= l; i++) if (k[i] != "-") print t[i]
+		}' "$1") || return 1
+	[[ -n "$path" ]] || return 1
+	awk -v p="$path" -v s="$start" -v e="$end" '
+		/^diff --git / { in_file = 0 }
+		/^\+\+\+ / && prev ~ /^--- / { in_file = ($0 == "+++ b/" p) }
+		in_file && /^@@ / { split($3, n, ","); c = substr(n[1], 2); d = (2 in n) ? n[2] : 1; if (s >= c && e < c + d) ok = 1 }
+		{ prev = $0 }
+		END { exit !ok }' "$2" || return 1
+	while [[ "$text" == *"$fence"* ]]; do fence+='`'; done
+	jq -n --arg path "$path" --argjson s "$start" --argjson e "$end" --arg body "${fence}suggestion"$'\n'"$text"$'\n'"$fence" \
+		'{path: $path, line: $e, body: $body} + (if $s < $e then {start_line: $s} else {} end)'
 }
 
 # fix_pr SPEC: push the fixes of the proven comments in SPEC ({pr, sha, branch, url, comments}) to the PR branch. Keep
@@ -395,10 +438,10 @@ push_proof() {
 	done
 	line=$(rg -n -m1 'TEST_CASE' "$test_file" | cut -d: -f1)
 	test_case=$(rg -o -m1 'TEST_CASE\(\s*"([^"]*)"' -r '$1' "$test_file")
-	printf '\n\nTest [`%s`](%s/blob/%s/%s#L%s) `%s`: fails on [this head](%s/commit/%s)' \
-		"$test_case" "$url" "$red" "$test_file" "$line" "$tag" "$url" "$red"
+	printf '\n\nTest [`%s`](%s/blob/%s/%s#L%s): fails [before](%s/commit/%s)' \
+		"$test_case" "$url" "$red" "$test_file" "$line" "$url" "$red"
 	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-red))' "$url" "$name"
-	printf ', passes with [the fix](%s/commit/%s)' "$url" "$green"
+	printf ', passes [after](%s/commit/%s)' "$url" "$green"
 	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-green))' "$url" "$name"
 	printf '.'
 }
