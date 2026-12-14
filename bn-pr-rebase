@@ -26,6 +26,14 @@ export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.config/claude}"
 log() { printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*"; }
 notify_user() { notify --app-name bn-pr-rebase --click "$1" "$2" "$3" || true; }
 
+# fetch_pr_head PR BRANCH HEAD_URL: fetch the PR head into a ref of its own and print its hash. Never read FETCH_HEAD:
+# other jobs fetch in the same repo and overwrite it between the fetch and the read.
+fetch_pr_head() {
+	local ref="refs/bn-pr-rebase/pr-$1"
+	git fetch --quiet --no-write-fetch-head "$3" "+refs/heads/$2:$ref" || return 1
+	git rev-parse --verify "$ref"
+}
+
 # Return true while the rebase is unfinished, the tree is dirty, or the PR diff has conflict markers.
 conflict_left() {
 	[[ -e "$(git rev-parse --git-path rebase-merge)" || -e "$(git rev-parse --git-path rebase-apply)" ]] && return 0
@@ -71,8 +79,7 @@ resolve_with_claude() {
 rebase_pr() {
 	local pr=$1 branch=$2 head_url=$3 onto=$4 upstream=${5:-$4}
 	local wt="$work_dir/pr-$pr" url="https://github.com/$base_repo/pull/$pr" key ok=0
-	git fetch --quiet "$head_url" "refs/heads/$branch" || return 1
-	old_oid=$(git rev-parse FETCH_HEAD)
+	old_oid=$(fetch_pr_head "$pr" "$branch" "$head_url") || return 1
 	# Move only the PR commits: start after the parent head saved by a failed restack, else after UPSTREAM, else ONTO,
 	# whichever the PR head still contains first.
 	for upstream in $(cat "$state_dir/parent-$pr" 2>/dev/null) "$upstream" "$onto"; do
@@ -269,8 +276,7 @@ fix_ci() {
 	local pr=$1 branch=$2 base=$3 head_url=$4 job
 	shift 4
 	local logs="$work_dir/pr-$pr-ci.log" state="$state_dir/ci-$pr" flaky="$work_dir/pr-$pr-flaky"
-	git fetch --quiet "$head_url" "refs/heads/$branch" || return 0
-	old_oid=$(git rev-parse FETCH_HEAD)
+	old_oid=$(fetch_pr_head "$pr" "$branch" "$head_url") || return 0
 	[[ -f "$state" ]] && rg -qxF "$old_oid" "$state" && return 0
 	for job; do
 		printf '=== job %s\n' "$job"
@@ -308,8 +314,7 @@ fix_reviews() {
 				and (.id | IN($seen | split("\n")[]) | not))
 			| {id, path, line, comments: [.comments.nodes[] | {author: .author.login, body}]}]') || return 1
 	[[ "$threads" != "[]" ]] || return 1
-	git fetch --quiet "$head_url" "refs/heads/$branch" || return 1
-	old_oid=$(git rev-parse FETCH_HEAD)
+	old_oid=$(fetch_pr_head "$pr" "$branch" "$head_url") || return 1
 	printf '%s\n' "$threads" >"$file"
 	jq -r '.[].id' <<<"$threads" >>"$state"
 	push_fix "$pr" "$branch" "$base" "$head_url" "review fix" "Reviewers left the unresolved review threads in $file.
