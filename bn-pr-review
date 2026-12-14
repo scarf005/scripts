@@ -190,9 +190,6 @@ review_pr() {
 				--argjson comments "$comments" '{pr: $pr, sha: $sha, branch: $branch, url: $url, comments: $comments}')" ||
 				status=$?
 			((status != 2)) || return 2
-			((status != 0)) || comments=$(jq -c --argjson t "$fixed_tags" --arg u "$fix_url" \
-				'map(if .tag | IN($t[]) then .body += "\n\nI pushed the fix in [this commit](\($u))." else . end)' \
-				<<<"$comments")
 		fi
 	fi
 	id=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
@@ -342,7 +339,7 @@ suggestion() {
 # fix_pr SPEC: push the fixes of the proven comments in SPEC ({pr, sha, branch, url, comments}) to the PR branch. Keep
 # the comments whose claim falsify-claim verifies, apply their fixes, and run all their tags with only their tests: the
 # tests must pass. Commit the tests and the fixes on the fork, then push the commit to the PR branch with a lease on the
-# reviewed head. Set fix_url and fixed_tags (a JSON array). Return 2 when the build lock was busy.
+# reviewed head. Return 2 when the build lock was busy.
 fix_pr() {
 	local pr sha branch url comment keep='[]' f paths commit name log="$state_dir/aside/fix.log" msg
 	IFS=$'\t' read -r pr sha branch url < <(jq -r '[.pr, .sha, .branch, .url] | @tsv' <<<"$1")
@@ -384,8 +381,6 @@ fails, and the patch \(.fix_file) fixes this defect at \(.path):\(.line): \(.cla
 	git push --quiet --force-with-lease="refs/heads/$branch:$sha" "$url" "$commit:refs/heads/$branch" ||
 		{ log "failed to push the fix of #$pr to $branch"; return 1; }
 	printf '%s\t%s\n' "$pr" "$commit" >>"$state_dir/fixed"
-	fix_url="https://github.com/$base_repo/pull/$pr/commits/$commit"
-	fixed_tags=$(jq -c 'map(.tag)' <<<"$keep")
 	log "pushed the fix of $(jq length <<<"$keep") comments to #$pr: $sha -> $commit"
 }
 
@@ -438,10 +433,10 @@ push_proof() {
 	done
 	line=$(rg -n -m1 'TEST_CASE' "$test_file" | cut -d: -f1)
 	test_case=$(rg -o -m1 'TEST_CASE\(\s*"([^"]*)"' -r '$1' "$test_file")
-	printf '\n\nTest [`%s`](%s/blob/%s/%s#L%s): red on [this head](%s/commit/%s)' \
+	printf '\n\nTest [`%s`](%s/blob/%s/%s#L%s): [red](%s/commit/%s)' \
 		"$test_case" "$url" "$red" "$test_file" "$line" "$url" "$red"
 	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-red))' "$url" "$name"
-	printf ', green with [the fix](%s/commit/%s)' "$url" "$green"
+	printf ', [green](%s/commit/%s)' "$url" "$green"
 	[[ "$ci" != true ]] || printf ' ([CI](%s/actions/workflows/matrix.yml?query=branch%%3A%s-green))' "$url" "$name"
 	printf '.'
 }
