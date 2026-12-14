@@ -348,7 +348,8 @@ fork_commit() {
 		fi
 	done | jq -s .) || return 1
 	base=$(gh api "repos/$fork/git/commits/$(jq -r .parent <<<"$1")" -q .tree.sha) || return 1
-	tree=$(jq -n --arg base "$base" --argjson e "$entries" '{base_tree: $base, tree: $e}' |
+	# Pass the entries on stdin: a file content over 128 KiB in one argument fails with E2BIG.
+	tree=$(jq --arg base "$base" '{base_tree: $base, tree: .}' <<<"$entries" |
 		gh api -X POST "repos/$fork/git/trees" --input - -q .sha) || return 1
 	jq --arg tree "$tree" '{message, tree: $tree, parents: [.parent]}' <<<"$1" |
 		gh api -X POST "repos/$fork/git/commits" --input - -q .sha
