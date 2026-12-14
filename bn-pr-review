@@ -298,7 +298,7 @@ fix_pr() {
 	local pr sha branch url comment keep='[]' f paths commit name log="$state_dir/aside/fix.log" msg
 	IFS=$'\t' read -r pr sha branch url < <(jq -r '[.pr, .sha, .branch, .url] | @tsv' <<<"$1")
 	while IFS= read -r comment; do
-		if falsify-claim --repo "$wt" "$(jq -r --arg sha "$sha" '"On commit \($sha) of Cataclysm-BN, the test \(.test_file)
+		if falsify-claim --repo "$wt" --timeout 900 "$(jq -r --arg sha "$sha" '"On commit \($sha) of Cataclysm-BN, the test \(.test_file)
 fails, and the patch \(.fix_file) fixes this defect at \(.path):\(.line): \(.claim)"' <<<"$comment")" >/dev/null; then
 			keep=$(jq -c --argjson c "$comment" '. + [$c]' <<<"$keep")
 		else
